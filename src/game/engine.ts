@@ -25,7 +25,7 @@ import {
   predictBallIntercept,
   stepBall,
 } from './physics'
-import { TennisRenderer } from './renderer'
+import { TennisRenderer3D } from './renderer3d'
 import { awardPoint, createInitialScore, getServeSide } from './scoring'
 import { sound } from './sound'
 import {
@@ -60,6 +60,11 @@ export interface MatchConfig {
   format: MatchFormat
   difficulty: Difficulty
 }
+
+const SWING_BUFFER_WINDOW = 0.22
+const COMBO_DEFER_WINDOW = 0.09
+const TOSS_APEX_TIME = 0.5
+const TOSS_NICE_HALF_WINDOW = 0.085
 
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v))
@@ -129,8 +134,7 @@ function createEmptyBall(): BallState {
 }
 
 export class TennisEngine {
-  private canvas: HTMLCanvasElement | null = null
-  private renderer = new TennisRenderer()
+  private renderer = new TennisRenderer3D()
   private config: MatchConfig
   private network: P2PNetwork | null
   private cpu: CpuController
@@ -152,7 +156,6 @@ export class TennisEngine {
   private particles: Particle[] = []
   private banner: BannerEvent | null = null
   private hitstopTimer = 0
-  private shakeIntensity = 0
   private hitSeq = 0
   private pointSeq = 0
   private pendingDoubleBounceTimer = -1
@@ -165,12 +168,15 @@ export class TennisEngine {
   private aimBufferTimer = 0
   private activeTouchButtons = new Set<string>()
 
-  // コンボ判定用
+  // コンボ & 先行スイングバッファ
   private lastPressButton: 'A' | 'B' | null = null
   private lastPressTime = -10
   private pressTimeA = -10
   private pressTimeB = -10
   private isButtonHeld = false
+  private swingBufferTimer = 0
+  private swingBufferShot: ShotType = 'topspin'
+  private comboDelayTimer = 0
 
   constructor(
     config: MatchConfig,
@@ -199,8 +205,14 @@ export class TennisEngine {
     return this.config.myRole === 'P1' ? this.p2 : this.p1
   }
 
-  attachCanvas(canvas: HTMLCanvasElement): () => void {
-    this.canvas = canvas
+  attachContainer(container: HTMLElement): () => void {
+    this.renderer.mount(container)
+
+    const resizeObserver = new ResizeObserver(() => {
+      this.renderer.resize()
+    })
+    resizeObserver.observe(container)
+
     const onKeyDown = (e: KeyboardEvent) => this.handleKeyDown(e)
     const onKeyUp = (e: KeyboardEvent) => this.handleKeyUp(e)
     const onBlur = () => this.clearInputs()
@@ -222,10 +234,11 @@ export class TennisEngine {
         cancelAnimationFrame(this.rafId)
         this.rafId = null
       }
+      resizeObserver.disconnect()
       window.removeEventListener('keydown', onKeyDown)
       window.removeEventListener('keyup', onKeyUp)
       window.removeEventListener('blur', onBlur)
-      this.canvas = null
+      this.renderer.dispose()
     }
   }
 
@@ -234,6 +247,8 @@ export class TennisEngine {
     this.activeTouchButtons.clear()
     this.touchAim = 0
     this.isButtonHeld = false
+    this.swingBufferTimer = 0
+    this.comboDelayTimer = 0
     this.localPlayer.isCharging = false
     this.localPlayer.chargeHoldTime = 0
     this.localPlayer.chargeLv = 0
@@ -364,6 +379,7 @@ export class TennisEngine {
 
     // 球種判定（ダイレクト補助 or コンボ or 単押し）
     let resolvedShot: ShotType = 'topspin'
+    let isComboUpgrade = false
     if (btn === 'flat' || btn === 'lob' || btn === 'drop') {
       resolvedShot = btn
       this.lastPressButton = null
@@ -371,10 +387,13 @@ export class TennisEngine {
       this.pressTimeA = now
       if (now - this.pressTimeB <= SIMUL_WINDOW) {
         resolvedShot = 'flat'
+        isComboUpgrade = true
       } else if (this.lastPressButton === 'B' && now - this.lastPressTime <= COMBO_WINDOW) {
         resolvedShot = 'drop'
+        isComboUpgrade = true
       } else if (this.lastPressButton === 'A' && now - this.lastPressTime <= COMBO_WINDOW) {
         resolvedShot = 'flat'
+        isComboUpgrade = true
       } else {
         resolvedShot = 'topspin'
       }
@@ -384,8 +403,10 @@ export class TennisEngine {
       this.pressTimeB = now
       if (now - this.pressTimeA <= SIMUL_WINDOW) {
         resolvedShot = 'flat'
+        isComboUpgrade = true
       } else if (this.lastPressButton === 'A' && now - this.lastPressTime <= COMBO_WINDOW) {
         resolvedShot = 'lob'
+        isComboUpgrade = true
       } else {
         resolvedShot = 'slice'
       }
@@ -393,10 +414,12 @@ export class TennisEngine {
       this.lastPressTime = now
     }
 
+    const wasCharging = me.isCharging
     this.isButtonHeld = true
     me.pendingShotType = resolvedShot
+    this.swingBufferShot = resolvedShot
+    this.swingBufferTimer = SWING_BUFFER_WINDOW
 
-    // ラリー中でボールが相手から飛んで来ている場合はチャージ開始
     if (
       this.phase === 'RALLY' &&
       this.ball.active &&
@@ -405,12 +428,25 @@ export class TennisEngine {
       !me.isDiving &&
       me.stunTimer <= 0
     ) {
-      // 既に十分近ければ即ヒット試み、そうでなければチャージ開始
-      const hitAttempted = this.tryPlayerSwing(me, resolvedShot, true)
-      if (!hitAttempted) {
-        me.isCharging = true
-        me.chargeHoldTime = 0
-        me.chargeLv = 0
+      if (isComboUpgrade || btn === 'flat' || btn === 'lob' || btn === 'drop') {
+        this.comboDelayTimer = 0
+        // コンボ2打目でもチャージ時間は維持したまま球種を切り替える
+        if (!wasCharging) {
+          const hitNow = this.tryPlayerSwing(me, resolvedShot, true)
+          if (!hitNow) {
+            me.isCharging = true
+            me.chargeHoldTime = 0
+            me.chargeLv = 0
+          }
+        }
+      } else {
+        // 1打目（A/B）の直後はコンボ2打目入力の猶予をわずかに設けて暴発を防ぐ
+        this.comboDelayTimer = COMBO_DEFER_WINDOW
+        if (!wasCharging) {
+          me.isCharging = true
+          me.chargeHoldTime = 0
+          me.chargeLv = 0
+        }
       }
     }
   }
@@ -419,8 +455,13 @@ export class TennisEngine {
     this.isButtonHeld = false
     const me = this.localPlayer
     if (me.isCharging && this.phase === 'RALLY' && this.ball.active && !this.ball.dead && this.ball.hitter !== me.role) {
-      // 離した瞬間に打てる距離なら打つ
-      this.tryPlayerSwing(me, me.pendingShotType, false)
+      // 離した瞬間に打てる距離なら即打球
+      const hitNow = this.tryPlayerSwing(me, me.pendingShotType, false)
+      if (!hitNow) {
+        // 少し早く離しても 0.22s の先行入力バッファで救済する
+        this.swingBufferShot = me.pendingShotType
+        this.swingBufferTimer = SWING_BUFFER_WINDOW
+      }
     }
     me.isCharging = false
     me.chargeHoldTime = 0
@@ -432,7 +473,6 @@ export class TennisEngine {
     if (pkt.seq <= this.hitSeq) return
     this.hitSeq = pkt.seq
 
-    // もしP1側でP2のダブルバウンド猶予待ち中だった場合、P2の打球が間に合ったのでキャンセル
     this.pendingDoubleBounceTimer = -1
     this.pendingDoubleBounceLoser = null
 
@@ -465,10 +505,8 @@ export class TennisEngine {
       this.showBanner('NICE SERVE!', undefined, '#e879f9', 0.95)
     } else if (pkt.isSmash) {
       this.showBanner('SMASH!', undefined, '#ffd700', 0.85)
-      this.shakeIntensity = 0.85
       this.hitstopTimer = SMASH_HITSTOP
     } else if (pkt.chargeLv === 2) {
-      this.shakeIntensity = 0.55
       this.hitstopTimer = LV2_HITSTOP
     }
   }
@@ -478,9 +516,15 @@ export class TennisEngine {
     const remote = this.remotePlayer
     remote.netTargetX = pkt.x
     remote.netTargetY = pkt.y
+    remote.vx = pkt.vx
+    remote.vy = pkt.vy
     remote.chargeLv = pkt.chargeLv
     remote.isCharging = pkt.isCharging
+    remote.pendingShotType = pkt.pendingShotType
+    remote.swingHand = pkt.swingHand
     remote.isDiving = pkt.isDiving
+    remote.diveDirX = pkt.diveDirX
+    remote.diveDirY = pkt.diveDirY
     remote.stunTimer = pkt.stunTimer
     remote.tossHeight = pkt.tossHeight
   }
@@ -508,7 +552,14 @@ export class TennisEngine {
 
   applyNetworkServeStart(pkt: ServeStartPacket): void {
     this.score = pkt.score
-    this.startNextServe(pkt.bannerText, pkt.bannerColor)
+    if (pkt.isFaultNotice) {
+      this.phase = 'POINT_OVER'
+      this.ball.dead = true
+      this.showBanner(pkt.bannerText ?? 'FAULT!', 'セカンドサーブ', pkt.bannerColor ?? '#fbbf24', 1.1)
+      this.emitSnapshot()
+      return
+    }
+    this.startNextServe()
   }
 
   restartMatch(): void {
@@ -539,7 +590,7 @@ export class TennisEngine {
     this.renderFrame()
 
     this.snapshotTimer += rawDt
-    if (this.snapshotTimer >= 0.08) {
+    if (this.snapshotTimer >= 0.05) {
       this.snapshotTimer = 0
       this.emitSnapshot()
     }
@@ -548,17 +599,13 @@ export class TennisEngine {
   private stepSimulation(dt: number): void {
     this.simTime += dt
 
-    if (this.aimBufferTimer > 0) {
-      this.aimBufferTimer = Math.max(0, this.aimBufferTimer - dt)
-    }
+    if (this.aimBufferTimer > 0) this.aimBufferTimer = Math.max(0, this.aimBufferTimer - dt)
+    if (this.swingBufferTimer > 0) this.swingBufferTimer = Math.max(0, this.swingBufferTimer - dt)
+    if (this.comboDelayTimer > 0) this.comboDelayTimer = Math.max(0, this.comboDelayTimer - dt)
 
     if (this.banner) {
       this.banner.timer -= dt
       if (this.banner.timer <= 0) this.banner = null
-    }
-
-    if (this.shakeIntensity > 0) {
-      this.shakeIntensity = Math.max(0, this.shakeIntensity - dt * 3.8)
     }
 
     this.updateParticles(dt)
@@ -578,9 +625,15 @@ export class TennisEngine {
           role: me.role,
           x: me.x,
           y: me.y,
+          vx: me.vx,
+          vy: me.vy,
           chargeLv: me.chargeLv,
           isCharging: me.isCharging,
+          pendingShotType: me.pendingShotType,
+          swingHand: me.swingHand,
           isDiving: me.isDiving,
+          diveDirX: me.diveDirX,
+          diveDirY: me.diveDirY,
           stunTimer: me.stunTimer,
           swingTimer: me.swingTimer,
           tossHeight: me.tossHeight,
@@ -632,8 +685,8 @@ export class TennisEngine {
       const serverPlayer = this.score.server === 'P1' ? this.p1 : this.p2
       serverPlayer.tossTimer += dt
       const t = serverPlayer.tossTimer
-      // 放物線トス高さ（頂点 t ≈ 0.72s）
-      serverPlayer.tossHeight = Math.max(0, 1.3 + 4.4 * t - 3.05 * t * t)
+      // 放物線トス高さ：t = 0.50s で正確に頂点 2.40m、t = 1.00s で 1.10m
+      serverPlayer.tossHeight = Math.max(0, 1.1 + 5.2 * t - 5.2 * t * t)
 
       if (this.config.mode === 'CPU' && this.score.server === 'P2') {
         const dec = this.cpu.shouldSwingServe(t)
@@ -644,7 +697,7 @@ export class TennisEngine {
       }
 
       // トスを打ち損ねて落下した場合（サーバー側クライアントが判定）
-      if (t >= 1.28 && this.score.server === this.config.myRole) {
+      if (t >= 1.04 && this.score.server === this.config.myRole) {
         serverPlayer.tossTimer = 0
         serverPlayer.tossHeight = 0
         this.phase = 'SERVE_WAIT'
@@ -659,7 +712,6 @@ export class TennisEngine {
       this.stepCpuInRally(dt)
     }
 
-    // 自キャラのチャージ＆スイング／ダイブ判定
     this.processLocalPlayerRallyAction(dt)
 
     // ボール物理更新
@@ -687,7 +739,6 @@ export class TennisEngine {
         const winner: PlayerRole = event.loser === 'P1' ? 'P2' : 'P1'
         this.resolvePoint(winner, 'POINT!', '2バウンド決着')
       } else if (this.config.myRole === 'P1') {
-        // P2側での2バウンドは通信遅延分の猶予(0.13s)を置いてから確定
         if (event.loser === 'P2') {
           this.pendingDoubleBounceTimer = 0.13
           this.pendingDoubleBounceLoser = 'P2'
@@ -763,7 +814,6 @@ export class TennisEngine {
       goalX = intercept.x
       goalY = intercept.y
     } else {
-      // 自分の打球後はベースライン中央寄りへ自動復帰
       goalX = clamp(player.x * 0.25, -1.6, 1.6)
       goalY = sideSign * 11.4
     }
@@ -773,7 +823,7 @@ export class TennisEngine {
     const dist = Math.hypot(dx, dy)
 
     const char = CHARACTERS[player.characterId]
-    // 重要：チャージ中は移動速度が通常の35%に低下する
+    // チャージ中は移動速度が通常の35%に低下する
     const maxSpeed = BASE_MOVE_SPEED * char.speed * (player.isCharging ? CHARGE_MOVE_MULT : 1.0)
 
     if (dist > 0.04) {
@@ -790,7 +840,8 @@ export class TennisEngine {
 
   private stepCpuInRally(dt: number): void {
     const cpuP = this.p2
-    const dec = this.cpu.decideRally(cpuP, this.p1, this.ball)
+    const intercept = predictBallIntercept(this.ball, 'P2', this.config.courtId)
+    const dec = this.cpu.decideRally(cpuP, this.p1, this.ball, intercept)
 
     if (!cpuP.isDiving && cpuP.stunTimer <= 0 && this.ball.active && !this.ball.dead && this.ball.hitter !== 'P2') {
       if (dec.wantCharge && !cpuP.isCharging) {
@@ -798,8 +849,13 @@ export class TennisEngine {
         cpuP.chargeHoldTime = 0
         cpuP.chargeLv = 0
         cpuP.pendingShotType = dec.shotType
-      } else if (!dec.wantCharge && cpuP.isCharging) {
+      } else if (dec.wantCharge && cpuP.isCharging) {
         cpuP.pendingShotType = dec.shotType
+      } else if (!dec.wantCharge && cpuP.isCharging) {
+        // チャージキャンセル漏れを確実に防ぐ
+        cpuP.isCharging = false
+        cpuP.chargeHoldTime = 0
+        cpuP.chargeLv = 0
       }
     } else {
       cpuP.isCharging = false
@@ -809,7 +865,6 @@ export class TennisEngine {
 
     this.stepPlayerEntity(cpuP, dt, true)
 
-    // CPUの打球／ダイブ判定
     if (this.ball.active && !this.ball.dead && this.ball.hitter !== 'P2' && !cpuP.isDiving && cpuP.stunTimer <= 0) {
       this.checkAutoHitOrDive(cpuP, dec.shotType, dec.aim, true)
     }
@@ -822,9 +877,18 @@ export class TennisEngine {
 
     const worldAim = this.getWorldAim()
 
-    // ボタン押下中・チャージ中の場合は打点到達で自動ヒット、または押しっぱなしでない場合もダイブ範囲なら飛びつく
     if (this.isButtonHeld || me.isCharging) {
+      // コンボ猶予タイマー消化中かつボールがまだ通り過ぎていないなら少し待つ
+      const ballMovingPast =
+        (me.role === 'P1' && this.ball.vy < 0 && this.ball.y <= me.y + 0.15) ||
+        (me.role === 'P2' && this.ball.vy > 0 && this.ball.y >= me.y - 0.15)
+      if (this.comboDelayTimer > 0 && !ballMovingPast) {
+        return
+      }
       this.checkAutoHitOrDive(me, me.pendingShotType, worldAim, true)
+    } else if (this.swingBufferTimer > 0) {
+      // 早押し救済：0.22秒バッファが残っていれば打点で即スイング
+      this.checkAutoHitOrDive(me, this.swingBufferShot, worldAim, true)
     } else {
       // ボタン未押下でも、球が抜ける直前にダイブ範囲内なら緊急オートダイブ
       this.checkAutoHitOrDive(me, 'topspin', worldAim, false)
@@ -841,7 +905,6 @@ export class TennisEngine {
     const dist = Math.hypot(this.ball.x - player.x, this.ball.y - player.y)
     const worldAim = this.getWorldAim()
 
-    // スマッシュ可能条件
     const canSmash =
       this.ball.isChanceBall &&
       this.ball.bounces === 0 &&
@@ -854,12 +917,13 @@ export class TennisEngine {
       return true
     }
 
-    if (dist <= swingReach && this.ball.z <= 2.35) {
+    const canVolley = Math.abs(player.y) < 6.5
+    if (dist <= swingReach && this.ball.z <= 2.25 && (this.ball.bounces >= 1 || canVolley)) {
       this.executeHit(player, shotType, player.chargeLv, worldAim, false, false)
       return true
     }
 
-    if (allowDive && dist > swingReach && dist <= diveReach && this.ball.z <= 1.95 && this.ball.bounces >= 1) {
+    if (allowDive && dist > swingReach && dist <= diveReach && this.ball.z <= 1.85 && this.ball.bounces >= 1) {
       this.executeHit(player, 'topspin', 0, worldAim, true, false)
       return true
     }
@@ -895,16 +959,17 @@ export class TennisEngine {
       return
     }
 
-    // 通常打球判定：バウンド後で高さが良いか、打点を通過する瞬間
-    if (wantsHit && dist <= swingReach && this.ball.z <= 2.2) {
-      const optimalZ = this.ball.bounces >= 1 ? this.ball.z >= 0.25 && this.ball.z <= 1.5 : this.ball.z <= 1.75
+    // 通常打球判定：ベースライン付近では1バウンド後に打ちやすい高さで打球（ネット前ボレーのみノーバウンド可）
+    const isNetVolleyPos = Math.abs(player.y) < 6.5
+    if (wantsHit && dist <= swingReach && this.ball.z <= 2.2 && (this.ball.bounces >= 1 || isNetVolleyPos || ballMovingPast)) {
+      const optimalZ = this.ball.bounces >= 1 ? this.ball.z >= 0.22 && this.ball.z <= 1.55 : this.ball.z <= 1.75
       if (optimalZ || ballMovingPast) {
         this.executeHit(player, shotType, player.chargeLv, worldAim, false, false)
         return
       }
     }
 
-    // ダイブ（飛びつき）判定：通常範囲外〜ダイブ範囲内で2バウンド直前／後方へ抜ける瞬間
+    // ダイブ（飛びつき）判定
     if (
       dist > swingReach &&
       dist <= diveReach &&
@@ -969,13 +1034,17 @@ export class TennisEngine {
       this.hitSeq,
     )
 
-    // プレイヤーアニメーション更新
     player.swingHand = this.ball.x >= player.x ? 'FORE' : 'BACK'
     player.swingDuration = isDive ? 0.32 : 0.24
     player.swingTimer = player.swingDuration
     player.isCharging = false
     player.chargeHoldTime = 0
     player.chargeLv = 0
+
+    if (player.role === this.config.myRole) {
+      this.swingBufferTimer = 0
+      this.comboDelayTimer = 0
+    }
 
     if (isDive) {
       const dx = this.ball.x - player.x
@@ -994,14 +1063,11 @@ export class TennisEngine {
 
     if (isSmash) {
       this.showBanner('SMASH!', undefined, '#ffd700', 0.85)
-      this.shakeIntensity = 0.85
       this.hitstopTimer = SMASH_HITSTOP
     } else if (effectiveCharge === 2) {
-      this.shakeIntensity = 0.55
       this.hitstopTimer = LV2_HITSTOP
     }
 
-    // オンラインなら自クライアント権威で即座に相手へ送信
     if (this.config.mode === 'ONLINE' && this.network && player.role === this.config.myRole) {
       this.network.sendShot({
         seq: this.hitSeq,
@@ -1056,6 +1122,8 @@ export class TennisEngine {
       p.netTargetY = p.y
     }
 
+    this.swingBufferTimer = 0
+    this.comboDelayTimer = 0
     this.ball = createEmptyBall()
     if (this.config.mode === 'CPU' && serverRole === 'P2') {
       this.cpu.resetServePlan()
@@ -1065,7 +1133,7 @@ export class TennisEngine {
   private startServeToss(server: PlayerEntity): void {
     this.phase = 'SERVE_TOSS'
     server.tossTimer = 0
-    server.tossHeight = 1.3
+    server.tossHeight = 1.1
   }
 
   private executePlayerServeSwing(server: PlayerEntity): void {
@@ -1073,11 +1141,11 @@ export class TennisEngine {
     let isNice = false
     let fault: ServeFaultType = 'NONE'
 
-    if (t >= 0.62 && t <= 0.83) {
+    if (Math.abs(t - TOSS_APEX_TIME) <= TOSS_NICE_HALF_WINDOW) {
       isNice = true
-    } else if (t < 0.43) {
+    } else if (t < 0.26) {
       fault = 'NET'
-    } else if (t > 0.98) {
+    } else if (t > 0.74) {
       fault = 'LONG'
     }
 
@@ -1095,7 +1163,7 @@ export class TennisEngine {
     const startPos = {
       x: server.x + (server.role === 'P1' ? 0.22 : -0.22),
       y: server.y + (server.role === 'P1' ? 0.35 : -0.35),
-      z: clamp(server.tossHeight + 0.55, 1.8, 2.75),
+      z: clamp(server.tossHeight + 0.35, 1.85, 2.75),
     }
 
     const shotType: ShotType = isNice ? 'flat' : 'topspin'
@@ -1150,7 +1218,6 @@ export class TennisEngine {
 
     if (isNice) {
       this.showBanner('NICE SERVE!', undefined, '#e879f9', 0.95)
-      this.shakeIntensity = 0.45
     }
 
     if (this.config.mode === 'ONLINE' && this.network && server.role === this.config.myRole) {
@@ -1180,7 +1247,6 @@ export class TennisEngine {
   }
 
   private handleServeFault(serverRole: PlayerRole, label: string): void {
-    // ホストまたはCPUモードが判定
     if (this.config.mode === 'ONLINE' && this.config.myRole !== 'P1') return
 
     this.score.faults += 1
@@ -1190,7 +1256,7 @@ export class TennisEngine {
       return
     }
 
-    // 1stフォルト：やり直し
+    // 1stフォルト：いったんフォルト演出のみ通知し、1.15秒後に POINT_OVER 終了から次のサーブを開始
     this.pointSeq += 1
     this.phase = 'POINT_OVER'
     this.phaseTimer = 1.15
@@ -1202,6 +1268,7 @@ export class TennisEngine {
         score: this.score,
         bannerText: label,
         bannerColor: '#fbbf24',
+        isFaultNotice: true,
       })
     }
     this.emitSnapshot()
@@ -1244,12 +1311,9 @@ export class TennisEngine {
     this.emitSnapshot()
   }
 
-  private startNextServe(bannerText?: string, bannerColor?: string): void {
+  private startNextServe(): void {
     this.phase = 'SERVE_WAIT'
     this.setupServePositions()
-    if (bannerText) {
-      this.showBanner(bannerText, 'セカンドサーブ', bannerColor ?? '#fbbf24', 1.0)
-    }
     this.emitSnapshot()
   }
 
@@ -1302,24 +1366,7 @@ export class TennisEngine {
   }
 
   private renderFrame(): void {
-    const canvas = this.canvas
-    if (!canvas) return
-    const ctx = canvas.getContext('2d')
-    if (!ctx) return
-
-    const dpr = Math.min(2, window.devicePixelRatio || 1)
-    const rect = canvas.getBoundingClientRect()
-    const targetW = Math.max(1, Math.round(rect.width * dpr))
-    const targetH = Math.max(1, Math.round(rect.height * dpr))
-
-    if (canvas.width !== targetW || canvas.height !== targetH) {
-      canvas.width = targetW
-      canvas.height = targetH
-    }
-
-    ctx.save()
-    ctx.scale(dpr, dpr)
-    this.renderer.render(ctx, rect.width, rect.height, {
+    this.renderer.render({
       courtId: this.config.courtId,
       flipCamera: this.flipCamera,
       phase: this.phase,
@@ -1327,16 +1374,15 @@ export class TennisEngine {
       p2: this.p2,
       ball: this.ball,
       particles: this.particles,
-      banner: this.banner,
-      shakeIntensity: this.shakeIntensity,
       time: this.simTime,
       localRole: this.config.myRole,
     })
-    ctx.restore()
   }
 
   private emitSnapshot(): void {
     let serveHint: string | null = null
+    let serveGauge: GameSnapshot['serveGauge'] = null
+
     if (this.phase === 'SERVE_WAIT') {
       serveHint =
         this.score.server === this.config.myRole
@@ -1344,6 +1390,12 @@ export class TennisEngine {
           : '相手のサーブを待っています...'
     } else if (this.phase === 'SERVE_TOSS' && this.score.server === this.config.myRole) {
       serveHint = '頂点（紫ゾーン）でショット！左右キーで打ち分け'
+      const me = this.localPlayer
+      serveGauge = {
+        active: true,
+        heightRatio: clamp((me.tossHeight - 1.1) / 1.3, 0, 1),
+        inNiceZone: Math.abs(me.tossTimer - TOSS_APEX_TIME) <= TOSS_NICE_HALF_WINDOW,
+      }
     }
 
     this.onSnapshot({
@@ -1355,7 +1407,11 @@ export class TennisEngine {
       myRole: this.config.myRole,
       mode: this.config.mode,
       bannerText: this.banner?.text ?? null,
+      banner: this.banner
+        ? { text: this.banner.text, subText: this.banner.subText, color: this.banner.color }
+        : null,
       serveHint,
+      serveGauge,
       p1ChargeLv: this.p1.chargeLv,
       p2ChargeLv: this.p2.chargeLv,
     })

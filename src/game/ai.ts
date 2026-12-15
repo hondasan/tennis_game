@@ -15,7 +15,7 @@ export class CpuController {
   private desiredChargeLv: 0 | 1 | 2 = 1
   private lastBallSeq = -1
   private serveWaitTimer = 0
-  private serveTossTargetTime = 0.72
+  private serveTossTargetTime = 0.50
   private serveIsNice = false
   private serveFault: ServeFaultType = 'NONE'
 
@@ -30,18 +30,19 @@ export class CpuController {
   resetServePlan(): void {
     this.serveWaitTimer = this.difficulty === 'easy' ? 0.9 : this.difficulty === 'normal' ? 0.65 : 0.45
     const r = Math.random()
+    // トス物理 z(t) = 1.1 + 5.2*t - 5.2*t^2（頂点 t = 0.50s）に合わせる
     if (this.difficulty === 'hard') {
       this.serveIsNice = r < 0.48
       this.serveFault = r > 0.97 ? 'LONG' : 'NONE'
-      this.serveTossTargetTime = this.serveIsNice ? 0.72 : 0.64
+      this.serveTossTargetTime = this.serveIsNice ? 0.50 : 0.42
     } else if (this.difficulty === 'normal') {
       this.serveIsNice = r < 0.22
       this.serveFault = r > 0.92 ? (Math.random() < 0.5 ? 'NET' : 'LONG') : 'NONE'
-      this.serveTossTargetTime = this.serveIsNice ? 0.72 : 0.60
+      this.serveTossTargetTime = this.serveIsNice ? 0.50 : 0.60
     } else {
       this.serveIsNice = r < 0.06
       this.serveFault = r > 0.84 ? (Math.random() < 0.5 ? 'NET' : 'LONG') : 'NONE'
-      this.serveTossTargetTime = this.serveIsNice ? 0.72 : 0.56
+      this.serveTossTargetTime = this.serveIsNice ? 0.50 : 0.39
     }
     this.chosenAim = Math.random() < 0.5 ? -1 : 1
   }
@@ -52,7 +53,7 @@ export class CpuController {
   }
 
   shouldSwingServe(tossTimer: number): { swing: boolean; isNice: boolean; fault: ServeFaultType; aim: AimDir } {
-    const triggerTime = this.serveFault === 'NET' ? 0.44 : this.serveFault === 'LONG' ? 0.88 : this.serveTossTargetTime
+    const triggerTime = this.serveFault === 'NET' ? 0.21 : this.serveFault === 'LONG' ? 0.78 : this.serveTossTargetTime
     if (tossTimer >= triggerTime) {
       return {
         swing: true,
@@ -68,6 +69,7 @@ export class CpuController {
     cpu: PlayerEntity,
     opponent: PlayerEntity,
     ball: BallState,
+    interceptTarget: { x: number; y: number },
   ): CpuDecision {
     if (!ball.active || ball.dead || ball.hitter === cpu.role) {
       return { wantCharge: false, shotType: this.chosenShot, aim: this.chosenAim }
@@ -79,14 +81,14 @@ export class CpuController {
       this.planShot(cpu, opponent, ball)
     }
 
-    const dist = Math.hypot(ball.x - cpu.x, ball.y - cpu.y)
+    const distToTarget = Math.hypot(interceptTarget.x - cpu.x, interceptTarget.y - cpu.y)
     const char = CHARACTERS[cpu.characterId]
     const reach = 1.2 * char.reach
 
-    // チャージ開始判断：遠すぎる場合は移動速度35%低下を避けるため走って近づく
-    let chargeStartDist = 2.6
-    if (this.difficulty === 'easy') chargeStartDist = 1.6
-    else if (this.difficulty === 'hard') chargeStartDist = 3.2
+    // インターセプト地点までの距離に基づき、遠すぎる場合は走って近づいてからチャージする
+    let chargeStartDist = 2.0
+    if (this.difficulty === 'easy') chargeStartDist = 1.1
+    else if (this.difficulty === 'hard') chargeStartDist = 2.5
 
     const needTime =
       this.desiredChargeLv === 2
@@ -97,7 +99,7 @@ export class CpuController {
 
     const wantCharge =
       this.desiredChargeLv > 0 &&
-      dist <= Math.max(reach + 0.6, chargeStartDist) &&
+      distToTarget <= Math.max(reach * 0.9, chargeStartDist) &&
       cpu.chargeHoldTime < needTime + 0.35
 
     return {
@@ -140,7 +142,6 @@ export class CpuController {
         this.chosenShot = 'flat'
       }
       this.desiredChargeLv = r < 0.6 ? 1 : 2
-      // 相手の逆を狙う率 70%
       if (Math.random() < 0.7) {
         this.chosenAim = opponent.x > 0.3 ? -1 : opponent.x < -0.3 ? 1 : Math.random() < 0.5 ? -1 : 1
       } else {

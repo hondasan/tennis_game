@@ -55,7 +55,7 @@ export function App() {
 
   const networkRef = useRef<P2PNetwork | null>(null)
   const engineRef = useRef<TennisEngine | null>(null)
-  const canvasRef = useRef<HTMLCanvasElement | null>(null)
+  const viewportRef = useRef<HTMLDivElement | null>(null)
   const lobbyRef = useRef<LobbyState>(DEFAULT_LOBBY)
   const myRoleRef = useRef<PlayerRole | null>(null)
   const screenRef = useRef<ScreenView>('TITLE')
@@ -98,7 +98,9 @@ export function App() {
         myRole: cfg.myRole,
         mode: 'ONLINE',
         bannerText: null,
+        banner: null,
         serveHint: null,
+        serveGauge: null,
         p1ChargeLv: 0,
         p2ChargeLv: 0,
       })
@@ -207,15 +209,15 @@ export function App() {
     }
   }, [initialRoomCode, getNetwork])
 
-  // Canvas & エンジン起動
+  // 3Dレンダラー & エンジン起動
   useEffect(() => {
-    if (screen !== 'GAME' || !matchConfig || !canvasRef.current) return
+    if (screen !== 'GAME' || !matchConfig || !viewportRef.current) return
     const net = matchConfig.mode === 'ONLINE' ? getNetwork() : null
     const engine = new TennisEngine(matchConfig, net, (snap) => {
       setSnapshot(snap)
     })
     engineRef.current = engine
-    const detach = engine.attachCanvas(canvasRef.current)
+    const detach = engine.attachContainer(viewportRef.current)
 
     return () => {
       detach()
@@ -303,7 +305,9 @@ export function App() {
       myRole: 'P1',
       mode: 'CPU',
       bannerText: null,
+      banner: null,
       serveHint: null,
+      serveGauge: null,
       p1ChargeLv: 0,
       p2ChargeLv: 0,
     })
@@ -381,7 +385,7 @@ export function App() {
 
   return (
     <div className="relative h-[100dvh] w-full overflow-hidden bg-[#091526] select-none touch-none">
-      <canvas ref={canvasRef} className="block h-full w-full touch-none" />
+      <div ref={viewportRef} className="h-full w-full touch-none" />
 
       {snapshot && (
         <GameHud

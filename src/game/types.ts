@@ -167,7 +167,9 @@ export interface GameSnapshot {
   myRole: PlayerRole
   mode: GameMode
   bannerText: string | null
+  banner: { text: string; subText?: string; color: string } | null
   serveHint: string | null
+  serveGauge: { active: boolean; heightRatio: number; inNiceZone: boolean } | null
   p1ChargeLv: 0 | 1 | 2
   p2ChargeLv: 0 | 1 | 2
 }
@@ -209,9 +211,15 @@ export type PlayerSyncPacket = {
   role: PlayerRole
   x: number
   y: number
+  vx: number
+  vy: number
   chargeLv: 0 | 1 | 2
   isCharging: boolean
+  pendingShotType: ShotType
+  swingHand: 'FORE' | 'BACK'
   isDiving: boolean
+  diveDirX: number
+  diveDirY: number
   stunTimer: number
   swingTimer: number
   tossHeight: number
@@ -231,4 +239,5 @@ export type ServeStartPacket = {
   score: ScoreState
   bannerText?: string
   bannerColor?: string
+  isFaultNotice?: boolean
 }

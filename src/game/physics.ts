@@ -53,6 +53,17 @@ function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v))
 }
 
+export function getServeBoxSignX(hitter: PlayerRole, serveSide: 'DEUCE' | 'AD'): 1 | -1 {
+  // P1 DEUCE stands at x=+1.5 (right) -> diagonal left box (-1)
+  // P1 AD    stands at x=-1.5 (left)  -> diagonal right box (+1)
+  // P2 DEUCE stands at x=-1.5 (left)  -> diagonal right box (+1)
+  // P2 AD    stands at x=+1.5 (right) -> diagonal left box (-1)
+  if (hitter === 'P1') {
+    return serveSide === 'DEUCE' ? -1 : 1
+  }
+  return serveSide === 'DEUCE' ? 1 : -1
+}
+
 export function computeShotTrajectory(input: TrajectoryInput): ComputedTrajectory {
   const char = CHARACTERS[input.characterId]
   const oppDir = input.hitter === 'P1' ? 1 : -1 // P1 hits toward +y, P2 hits toward -y
@@ -64,16 +75,7 @@ export function computeShotTrajectory(input: TrajectoryInput): ComputedTrajector
   let ty = oppDir * 8.5
 
   if (input.isServe) {
-    // P1 serves from -y: DEUCE hits to +x service box (0..4.11), AD hits to -x (-4.11..0)
-    // P2 serves from +y: DEUCE hits to -x (-4.11..0), AD hits to +x (0..4.11)
-    const boxSignX =
-      input.hitter === 'P1'
-        ? input.serveSide === 'DEUCE'
-          ? 1
-          : -1
-        : input.serveSide === 'DEUCE'
-          ? -1
-          : 1
+    const boxSignX = getServeBoxSignX(input.hitter, input.serveSide)
     // worldAim: -1 = left, 0 = center of box, +1 = right
     const boxCenterX = boxSignX * 2.05
     const spreadX = 1.45 * char.angle
@@ -383,14 +385,7 @@ export function isBounceInBounds(ball: BallState): boolean {
 
   if (ball.isServe) {
     // 対角サービスボックス内か判定
-    const expectedSignX =
-      ball.hitter === 'P1'
-        ? ball.serveSide === 'DEUCE'
-          ? 1
-          : -1
-        : ball.serveSide === 'DEUCE'
-          ? -1
-          : 1
+    const expectedSignX = getServeBoxSignX(ball.hitter, ball.serveSide)
     const absY = Math.abs(ball.y)
     const inX =
       expectedSignX > 0
