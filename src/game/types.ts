@@ -137,6 +137,17 @@ export type ScoreState = {
   pointNumberInTiebreak: number
 }
 
+export type HitTiming = 'JUST' | 'NORMAL' | 'EARLY' | 'LATE'
+
+export interface ImpactRing {
+  x: number
+  y: number
+  z: number
+  color: string
+  timer: number
+  duration: number
+}
+
 export interface BannerEvent {
   text: string
   subText?: string
@@ -172,6 +183,18 @@ export interface GameSnapshot {
   serveGauge: { active: boolean; heightRatio: number; inNiceZone: boolean } | null
   p1ChargeLv: 0 | 1 | 2
   p2ChargeLv: 0 | 1 | 2
+  rallyCount: number
+  shotFeedback: { text: string; subText?: string; color: string } | null
+  inputState: {
+    left: boolean
+    right: boolean
+    btnA: boolean
+    btnB: boolean
+    btnFlat: boolean
+    activeShot: ShotType | null
+    isCharging: boolean
+    chargeLv: 0 | 1 | 2
+  }
 }
 
 export interface LobbyState {

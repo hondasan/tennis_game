@@ -33,6 +33,8 @@ export interface TrajectoryInput {
   isNiceServe: boolean
   serveSide: 'DEUCE' | 'AD'
   serveFaultType?: ServeFaultType
+  timingSpeedMult?: number
+  timingAngleMult?: number
 }
 
 export interface ComputedTrajectory {
@@ -69,6 +71,8 @@ export function computeShotTrajectory(input: TrajectoryInput): ComputedTrajector
   const oppDir = input.hitter === 'P1' ? 1 : -1 // P1 hits toward +y, P2 hits toward -y
   const chargeMult = CHARGE_SPEED_MULT[input.chargeLv]
   const serveFaultType: ServeFaultType = input.serveFaultType ?? 'NONE'
+  const timingSpeedMult = input.timingSpeedMult ?? 1.0
+  const timingAngleMult = input.timingAngleMult ?? 1.0
 
   // 1. Determine target (tx, ty)
   let tx = 0
@@ -93,30 +97,36 @@ export function computeShotTrajectory(input: TrajectoryInput): ComputedTrajector
     tx = clamp(input.worldAim * 1.15, -2.1, 2.1)
     ty = oppDir * 5.3
   } else if (input.isSmash) {
-    const maxW = (SINGLES_HALF_WIDTH - 0.28) * Math.min(1.06, 0.92 + 0.08 * char.angle)
-    tx = input.worldAim === 0 ? 0 : input.worldAim * clamp(maxW, 2.5, SINGLES_HALF_WIDTH - 0.18)
-    ty = oppDir * 7.2
+    const maxW = (SINGLES_HALF_WIDTH - 0.24) * Math.min(1.06, 0.92 + 0.08 * char.angle)
+    tx = input.worldAim === 0 ? 0 : input.worldAim * clamp(maxW, 2.5, SINGLES_HALF_WIDTH - 0.14)
+    ty = oppDir * 7.4
   } else if (input.shotType === 'drop') {
     const netDist = Math.abs(input.startPos.y)
-    const angleBonus = (netDist < 7 ? 1.0 : 0.85) * char.angle
-    tx = input.worldAim * clamp(2.85 * angleBonus, 1.5, SINGLES_HALF_WIDTH - 0.35)
-    ty = oppDir * (2.65 + (input.chargeLv === 0 ? 0.55 : input.chargeLv === 1 ? 0.25 : 0.0))
+    const angleBonus = (netDist < 7 ? 1.0 : 0.85) * char.angle * timingAngleMult
+    tx = input.worldAim * clamp(2.85 * angleBonus, 1.3, SINGLES_HALF_WIDTH - 0.35)
+    ty = oppDir * (1.75 + (input.chargeLv === 0 ? 0.6 : input.chargeLv === 1 ? 0.3 : 0.0))
   } else if (input.shotType === 'lob') {
-    tx = input.worldAim * clamp(2.7 * char.angle, 1.4, SINGLES_HALF_WIDTH - 0.4)
+    tx = input.worldAim * clamp(2.7 * char.angle * timingAngleMult, 1.3, SINGLES_HALF_WIDTH - 0.35)
     ty = oppDir * (10.5 + input.chargeLv * 0.32)
   } else {
     // topspin / slice / flat
     const netProximity = clamp((13 - Math.abs(input.startPos.y)) / 10, 0, 1)
     const chargeAngleBonus = input.chargeLv === 2 ? 1.07 : input.chargeLv === 1 ? 1.02 : 0.92
     const maxLat = clamp(
-      (SINGLES_HALF_WIDTH - 0.35) * (0.86 + 0.12 * char.angle) * chargeAngleBonus + netProximity * 0.15,
-      2.4,
-      SINGLES_HALF_WIDTH - 0.16,
+      (SINGLES_HALF_WIDTH - 0.35) * (0.86 + 0.12 * char.angle) * chargeAngleBonus * timingAngleMult +
+        netProximity * 0.15,
+      1.8,
+      SINGLES_HALF_WIDTH - 0.14,
     )
-    tx = input.worldAim === 0 ? (Math.abs(input.startPos.x) > 2.2 ? -Math.sign(input.startPos.x) * 0.8 : 0) : input.worldAim * maxLat
+    tx =
+      input.worldAim === 0
+        ? Math.abs(input.startPos.x) > 2.2
+          ? -Math.sign(input.startPos.x) * 0.8
+          : 0
+        : input.worldAim * maxLat
 
     if (input.shotType === 'flat') {
-      ty = oppDir * (9.8 + input.chargeLv * 0.65)
+      ty = oppDir * (9.9 + input.chargeLv * 0.65)
     } else if (input.shotType === 'slice') {
       ty = oppDir * (8.6 + input.chargeLv * 0.5)
     } else {
@@ -150,16 +160,16 @@ export function computeShotTrajectory(input: TrajectoryInput): ComputedTrajector
         gravity = 15.5
         break
       case 'flat':
-        baseSpeed = 24.5 * chargeMult
-        gravity = 15.0
+        baseSpeed = 27.5 * chargeMult
+        gravity = 14.5
         break
       case 'lob':
         baseSpeed = 13.0 * (1 + input.chargeLv * 0.06)
         gravity = 16.5
         break
       case 'drop':
-        baseSpeed = 11.4
-        gravity = 19.0
+        baseSpeed = 12.2
+        gravity = 19.5
         break
       case 'smash':
         baseSpeed = 34.0 * chargeMult
@@ -168,24 +178,23 @@ export function computeShotTrajectory(input: TrajectoryInput): ComputedTrajector
     }
   }
 
-  const speedScale = input.isDive ? 1.0 : char.shotSpeed
-  let T = clamp(dist / (baseSpeed * speedScale), 0.34, 1.85)
+  const speedScale = input.isDive ? 1.0 : char.shotSpeed * timingSpeedMult
+  let T = clamp(dist / (baseSpeed * speedScale), 0.32, 1.85)
   if (input.shotType === 'lob' && !input.isDive && !input.isServe) {
     T = clamp(T * 1.18, 1.12, 1.75)
   } else if (input.shotType === 'drop' && !input.isDive && !input.isServe) {
-    T = clamp(T * 1.05, 0.72, 1.25)
+    T = clamp(T * 0.9, 0.62, 0.92)
   }
 
-  // 3. Determine lateral curveAcc
+  // 3. Determine lateral curveAcc（スライス・トップスピンの曲がりを大幅に強調）
   let curveAcc = 0
   if (!input.isDive && !input.isServe && !input.isSmash) {
-    const curveChargeBonus = 1 + input.chargeLv * 0.24
-    // 打ち分け方向がある場合はカーブで外側/内側へ曲げる
+    const curveChargeBonus = 1 + input.chargeLv * 0.25
     const aimSign = input.worldAim !== 0 ? input.worldAim : input.startPos.x >= 0 ? -1 : 1
     if (input.shotType === 'slice') {
-      curveAcc = aimSign * 2.85 * char.curve * curveChargeBonus
+      curveAcc = aimSign * 6.8 * char.curve * curveChargeBonus
     } else if (input.shotType === 'topspin') {
-      curveAcc = aimSign * 0.95 * char.curve * curveChargeBonus
+      curveAcc = aimSign * 2.2 * char.curve * curveChargeBonus
     }
   }
 
@@ -219,7 +228,14 @@ export function computeShotTrajectory(input: TrajectoryInput): ComputedTrajector
   if (crossesNet && Math.abs(vy) > 0.01) {
     const tNet = -input.startPos.y / vy
     if (tNet > 0 && tNet < T) {
-      const minNetClearance = input.shotType === 'lob' ? NET_HEIGHT + 2.8 : input.isDive ? NET_HEIGHT + 1.15 : NET_HEIGHT + 0.2
+      const minNetClearance =
+        input.shotType === 'lob'
+          ? NET_HEIGHT + 2.8
+          : input.isDive
+            ? NET_HEIGHT + 1.15
+            : input.shotType === 'flat'
+              ? NET_HEIGHT + 0.12
+              : NET_HEIGHT + 0.2
       const linearZAtNet = z0 * (1 - tNet / T)
       const neededGravity = (2 * (minNetClearance - linearZAtNet)) / (tNet * (T - tNet))
       if (neededGravity > gravity) {
@@ -247,8 +263,8 @@ export function computeShotTrajectory(input: TrajectoryInput): ComputedTrajector
         const tSmash = (vz + Math.sqrt(disc)) / gravity
         const sy = input.startPos.y + vy * tSmash
         const sx = input.startPos.x + vx * tSmash + 0.5 * curveAcc * tSmash * tSmash
-        // ロブが浅すぎる／ダイブ返球の場合にスマッシュ可能（深いロブでも手前にいれば可）
-        if ((input.isDive || Math.abs(sy) < 9.2) && sy * oppDir > 0.8) {
+        // ロブ／ダイブ返球がスマッシュ可能高さを通過すれば★マーカーを表示
+        if ((input.isDive || Math.abs(sy) < 10.2) && sy * oppDir > 0.8) {
           isChanceBall = true
           starX = sx
           starY = sy

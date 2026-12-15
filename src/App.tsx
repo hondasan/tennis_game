@@ -52,6 +52,11 @@ export function App() {
     if (typeof window === 'undefined') return true
     return 'ontouchstart' in window || navigator.maxTouchPoints > 0 || window.innerWidth < 1024
   })
+  const [showKeyGuide, setShowKeyGuide] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true
+    const isTouchDevice = 'ontouchstart' in window || navigator.maxTouchPoints > 0
+    return !isTouchDevice || window.innerWidth >= 1024
+  })
 
   const networkRef = useRef<P2PNetwork | null>(null)
   const engineRef = useRef<TennisEngine | null>(null)
@@ -103,6 +108,18 @@ export function App() {
         serveGauge: null,
         p1ChargeLv: 0,
         p2ChargeLv: 0,
+        rallyCount: 0,
+        shotFeedback: null,
+        inputState: {
+          left: false,
+          right: false,
+          btnA: false,
+          btnB: false,
+          btnFlat: false,
+          activeShot: null,
+          isCharging: false,
+          chargeLv: 0,
+        },
       })
       setPeerDroppedModal(false)
       setScreen('GAME')
@@ -310,6 +327,18 @@ export function App() {
       serveGauge: null,
       p1ChargeLv: 0,
       p2ChargeLv: 0,
+      rallyCount: 0,
+      shotFeedback: null,
+      inputState: {
+        left: false,
+        right: false,
+        btnA: false,
+        btnB: false,
+        btnFlat: false,
+        activeShot: null,
+        isCharging: false,
+        chargeLv: 0,
+      },
     })
     setScreen('GAME')
   }
@@ -394,8 +423,10 @@ export function App() {
           connStatus={connStatus}
           muted={muted}
           showTouchUi={showTouchUi}
+          showKeyGuide={showKeyGuide}
           onToggleMute={handleToggleMute}
           onToggleTouchUi={() => setShowTouchUi((v) => !v)}
+          onToggleKeyGuide={() => setShowKeyGuide((v) => !v)}
           onExit={handleExitGame}
         />
       )}

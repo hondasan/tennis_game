@@ -9,7 +9,7 @@ import {
   SHOT_PARAMS,
   SINGLES_HALF_WIDTH,
 } from './constants'
-import { BallState, CharacterId, CourtId, MatchPhase, Particle, PlayerEntity } from './types'
+import { AimDir, BallState, CharacterId, CourtId, ImpactRing, MatchPhase, Particle, PlayerEntity } from './types'
 
 export interface RenderState {
   courtId: CourtId
@@ -19,8 +19,13 @@ export interface RenderState {
   p2: PlayerEntity
   ball: BallState
   particles: Particle[]
+  impactRings: ImpactRing[]
   time: number
   localRole: 'P1' | 'P2'
+  cameraShake: number
+  zoomPunch: number
+  localScreenAim: AimDir
+  showAimGuide: boolean
 }
 
 interface PlayerRig {
@@ -35,6 +40,7 @@ interface PlayerRig {
   leftArmPivot: THREE.Group
   rightArmPivot: THREE.Group
   racketGroup: THREE.Group
+  swingArcMesh: THREE.Mesh
   shadowMesh: THREE.Mesh
   chargeGroup: THREE.Group
   chargeFillMesh: THREE.Mesh
@@ -54,19 +60,15 @@ function createCourtSurfaceTexture(courtId: CourtId): THREE.CanvasTexture {
   if (courtId === 'hard') {
     ctx.fillStyle = '#204d82'
     ctx.fillRect(0, 0, 512, 1024)
-    // 細かなハードコート・アクリル粒子
     for (let i = 0; i < 6500; i++) {
       const x = (Math.sin(i * 12.9898) * 43758.5453) % 1
       const y = (Math.sin(i * 78.233) * 43758.5453) % 1
-      const px = Math.abs(x) * 512
-      const py = Math.abs(y) * 1024
       ctx.fillStyle = i % 2 === 0 ? 'rgba(255,255,255,0.035)' : 'rgba(8,22,42,0.06)'
-      ctx.fillRect(px, py, 2, 2)
+      ctx.fillRect(Math.abs(x) * 512, Math.abs(y) * 1024, 2, 2)
     }
   } else if (courtId === 'clay') {
     ctx.fillStyle = '#b45332'
     ctx.fillRect(0, 0, 512, 1024)
-    // 横方向のブラシ掃き筋
     for (let y = 0; y < 1024; y += 6) {
       ctx.fillStyle = y % 12 === 0 ? 'rgba(130,45,20,0.08)' : 'rgba(235,160,120,0.05)'
       ctx.fillRect(0, y, 512, 3)
@@ -78,7 +80,6 @@ function createCourtSurfaceTexture(courtId: CourtId): THREE.CanvasTexture {
       ctx.fillRect(Math.abs(x) * 512, Math.abs(y) * 1024, 2, 2)
     }
   } else {
-    // グラスコート：2色ストライプ＋芝目
     const strips = 10
     const stripH = 1024 / strips
     for (let s = 0; s < strips; s++) {
@@ -152,10 +153,10 @@ function createTennisBallTexture(): THREE.CanvasTexture {
   canvas.width = 128
   canvas.height = 64
   const ctx = canvas.getContext('2d')!
-  ctx.fillStyle = '#d4e821'
+  ctx.fillStyle = '#e8ff2b'
   ctx.fillRect(0, 0, 128, 64)
-  ctx.strokeStyle = '#f8fafc'
-  ctx.lineWidth = 4
+  ctx.strokeStyle = '#ffffff'
+  ctx.lineWidth = 5
   ctx.beginPath()
   ctx.arc(32, 32, 24, -Math.PI * 0.65, Math.PI * 0.65)
   ctx.stroke()
@@ -186,8 +187,8 @@ function createSkyTexture(): THREE.CanvasTexture {
 
 function createStarShape(): THREE.Shape {
   const shape = new THREE.Shape()
-  const outer = 0.72
-  const inner = 0.32
+  const outer = 0.78
+  const inner = 0.35
   for (let i = 0; i < 10; i++) {
     const r = i % 2 === 0 ? outer : inner
     const a = (i * Math.PI) / 5 - Math.PI / 2
@@ -200,11 +201,32 @@ function createStarShape(): THREE.Shape {
   return shape
 }
 
+function createAimArrowShape(): THREE.Shape {
+  const s = new THREE.Shape()
+  // +Y方向が前（回転後 -Z 方向へ伸ばす）
+  s.moveTo(-0.08, 0.3)
+  s.lineTo(0.08, 0.3)
+  s.lineTo(0.08, 1.75)
+  s.lineTo(0.28, 1.75)
+  s.lineTo(0, 2.35)
+  s.lineTo(-0.28, 1.75)
+  s.lineTo(-0.08, 1.75)
+  s.closePath()
+  return s
+}
+
 export class TennisRenderer3D {
   private container: HTMLElement | null = null
   private renderer: THREE.WebGLRenderer | null = null
   private scene: THREE.Scene | null = null
   private camera: THREE.PerspectiveCamera | null = null
+
+  // カメラベース設定＆追従補間
+  private baseFov = 40
+  private baseCamY = 9.2
+  private baseCamZ = 20.5
+  private baseLookZ = -1.8
+  private camFollowX = 0
 
   private currentCourtId: CourtId | null = null
   private courtInnerMat: THREE.MeshStandardMaterial | null = null
@@ -217,16 +239,30 @@ export class TennisRenderer3D {
 
   private ballMesh: THREE.Mesh | null = null
   private ballShadowMesh: THREE.Mesh | null = null
-  private targetRingMesh: THREE.Mesh | null = null
-  private targetRingMat: THREE.MeshBasicMaterial | null = null
+  private targetRingGroup: THREE.Group | null = null
+  private targetOuterMat: THREE.MeshBasicMaterial | null = null
+  private targetInnerMat: THREE.MeshBasicMaterial | null = null
   private smashStarGroup: THREE.Group | null = null
 
   private trailMesh: THREE.Mesh | null = null
   private trailGeom: THREE.BufferGeometry | null = null
-  private trailMat: THREE.MeshBasicMaterial | null = null
 
+  private aimArrowGroup: THREE.Group | null = null
+  private aimArrowMat: THREE.MeshBasicMaterial | null = null
+  private aimAngleSmoothed = 0
+
+  private impactRingMeshes: THREE.Mesh[] = []
   private particleMeshes: THREE.Mesh[] = []
   private disposables: Array<{ dispose: () => void }> = []
+
+  // 作業用ベクトル（GC回避）
+  private tmpPosA = new THREE.Vector3()
+  private tmpPosB = new THREE.Vector3()
+  private tmpTan = new THREE.Vector3()
+  private tmpMid = new THREE.Vector3()
+  private tmpToCam = new THREE.Vector3()
+  private tmpSide = new THREE.Vector3()
+  private tmpCol = new THREE.Color()
 
   mount(container: HTMLElement): void {
     this.container = container
@@ -236,7 +272,7 @@ export class TennisRenderer3D {
     renderer.shadowMap.enabled = true
     renderer.shadowMap.type = THREE.PCFSoftShadowMap
     renderer.toneMapping = THREE.ACESFilmicToneMapping
-    renderer.toneMappingExposure = 1.05
+    renderer.toneMappingExposure = 1.06
     renderer.domElement.style.display = 'block'
     renderer.domElement.style.width = '100%'
     renderer.domElement.style.height = '100%'
@@ -272,33 +308,35 @@ export class TennisRenderer3D {
     this.renderer.setSize(width, height, false)
     this.camera.aspect = aspect
 
-    // 固定ワイド3Dカメラ：画面比率に応じてコート全体（横±5.8m、手前+13.5m〜奥-13.5m）が確実に収まるよう調整
     if (aspect < 0.95) {
-      // スマホ・縦画面
-      const neededHalfWidth = 6.3
-      const camZ = 25.5
-      const camY = 12.6
-      const distToCenter = Math.hypot(camZ + 0.5, camY)
-      const halfHFov = Math.atan(neededHalfWidth / (distToCenter * 0.85))
+      // スマホ縦画面：横幅＆奥行きの視認性を確保しつつ少し寄せたダイナミック画角
+      const neededHalfWidth = 5.9
+      this.baseCamZ = 22.8
+      this.baseCamY = 11.4
+      this.baseLookZ = -0.8
+      const distToCenter = Math.hypot(this.baseCamZ + 0.5, this.baseCamY)
+      const halfHFov = Math.atan(neededHalfWidth / (distToCenter * 0.88))
       const vFovRad = 2 * Math.atan(Math.tan(halfHFov) / Math.max(0.42, aspect))
-      const vFovDeg = THREE.MathUtils.clamp(THREE.MathUtils.radToDeg(vFovRad), 44, 74)
-      this.camera.fov = vFovDeg
-      this.camera.position.set(0, camY, camZ)
-      this.camera.lookAt(0, 0.25, -0.8)
+      this.baseFov = THREE.MathUtils.clamp(THREE.MathUtils.radToDeg(vFovRad), 44, 72)
     } else {
-      // PC・タブレット横画面
-      this.camera.fov = aspect < 1.35 ? 43 : 38
-      this.camera.position.set(0, 10.6, 23.8)
-      this.camera.lookAt(0, 0.35, -1.6)
+      // PC・タブレット横画面：迫力ある寄りの視点
+      this.baseFov = aspect < 1.35 ? 44 : 40
+      this.baseCamY = 9.2
+      this.baseCamZ = 20.5
+      this.baseLookZ = -1.8
     }
+
+    this.camera.fov = this.baseFov
+    this.camera.position.set(this.camFollowX, this.baseCamY, this.baseCamZ)
+    this.camera.lookAt(this.camFollowX * 0.45, 0.35, this.baseLookZ)
     this.camera.updateProjectionMatrix()
   }
 
   private buildLights(scene: THREE.Scene): void {
-    const hemi = new THREE.HemisphereLight('#e6f0ff', '#3a4a3f', 0.88)
+    const hemi = new THREE.HemisphereLight('#e6f0ff', '#3a4a3f', 0.9)
     scene.add(hemi)
 
-    const sun = new THREE.DirectionalLight('#fff6e5', 1.45)
+    const sun = new THREE.DirectionalLight('#fff6e5', 1.48)
     sun.position.set(14, 24, 14)
     sun.castShadow = true
     sun.shadow.mapSize.set(1024, 1024)
@@ -311,20 +349,18 @@ export class TennisRenderer3D {
     sun.shadow.bias = -0.0005
     scene.add(sun)
 
-    const fill = new THREE.DirectionalLight('#bfd9ff', 0.35)
+    const fill = new THREE.DirectionalLight('#bfd9ff', 0.38)
     fill.position.set(-14, 12, -14)
     scene.add(fill)
   }
 
   private buildStadium(scene: THREE.Scene): void {
-    // スカイドーム
     const skyGeo = new THREE.SphereGeometry(85, 24, 16)
     const skyTex = createSkyTexture()
     const skyMat = new THREE.MeshBasicMaterial({ map: skyTex, side: THREE.BackSide, fog: false })
     scene.add(new THREE.Mesh(skyGeo, skyMat))
     this.disposables.push(skyGeo, skyTex, skyMat)
 
-    // 外周地面
     const groundGeo = new THREE.PlaneGeometry(140, 140)
     const groundMat = new THREE.MeshStandardMaterial({ color: '#334155', roughness: 0.95 })
     const ground = new THREE.Mesh(groundGeo, groundMat)
@@ -334,15 +370,12 @@ export class TennisRenderer3D {
     scene.add(ground)
     this.disposables.push(groundGeo, groundMat)
 
-    // コート周囲の落ち着いたウォールフェンス（奥・左右・手前低フェンス）
     const wallMat = new THREE.MeshStandardMaterial({ color: '#1b3148', roughness: 0.78 })
-    const trimMat = new THREE.MeshStandardMaterial({ color: '#94a3b8', roughness: 0.5 })
-    this.disposables.push(wallMat, trimMat)
-
+    this.disposables.push(wallMat)
     const wallSpecs: Array<{ w: number; h: number; d: number; x: number; z: number }> = [
-      { w: 20.6, h: 1.5, d: 0.35, x: 0, z: -17.5 }, // 奥フェンス
-      { w: 0.35, h: 1.4, d: 35.2, x: -10.2, z: 0 }, // 左フェンス
-      { w: 0.35, h: 1.4, d: 35.2, x: 10.2, z: 0 }, // 右フェンス
+      { w: 20.6, h: 1.5, d: 0.35, x: 0, z: -17.5 },
+      { w: 0.35, h: 1.4, d: 35.2, x: -10.2, z: 0 },
+      { w: 0.35, h: 1.4, d: 35.2, x: 10.2, z: 0 },
     ]
     for (const ws of wallSpecs) {
       const geo = new THREE.BoxGeometry(ws.w, ws.h, ws.d)
@@ -354,7 +387,6 @@ export class TennisRenderer3D {
       this.disposables.push(geo)
     }
 
-    // 観客スタンド（段差構造：奥・左・右）
     const tierMat = new THREE.MeshStandardMaterial({ color: '#475569', roughness: 0.88 })
     const seatMat = new THREE.MeshStandardMaterial({ color: '#264363', roughness: 0.75 })
     this.disposables.push(tierMat, seatMat)
@@ -379,7 +411,6 @@ export class TennisRenderer3D {
       this.disposables.push(sideGeo)
     }
 
-    // 観客シルエット（InstancedMesh で軽量描画）
     const specGeo = new THREE.CapsuleGeometry(0.18, 0.34, 4, 6)
     const specMat = new THREE.MeshStandardMaterial({ roughness: 0.85 })
     const count = 160
@@ -392,18 +423,11 @@ export class TennisRenderer3D {
       const tier = i % 4
       const y = 2.25 + tier * 0.95
       if (i < 80) {
-        // 奥スタンド
-        const x = -11 + ((i * 1.37) % 22)
-        const z = -19.2 - tier * 1.6
-        dummy.position.set(x, y, z)
+        dummy.position.set(-11 + ((i * 1.37) % 22), y, -19.2 - tier * 1.6)
       } else if (i < 120) {
-        // 左スタンド
-        const z = -14 + (((i - 80) * 1.45) % 28)
-        dummy.position.set(-11.8 - tier * 1.6, y, z)
+        dummy.position.set(-11.8 - tier * 1.6, y, -14 + (((i - 80) * 1.45) % 28))
       } else {
-        // 右スタンド
-        const z = -14 + (((i - 120) * 1.45) % 28)
-        dummy.position.set(11.8 + tier * 1.6, y, z)
+        dummy.position.set(11.8 + tier * 1.6, y, -14 + (((i - 120) * 1.45) % 28))
       }
       dummy.updateMatrix()
       inst.setMatrixAt(idx, dummy.matrix)
@@ -416,7 +440,6 @@ export class TennisRenderer3D {
     scene.add(inst)
     this.disposables.push(specGeo, specMat)
 
-    // 照明塔（4隅）
     const poleGeo = new THREE.CylinderGeometry(0.18, 0.26, 15, 8)
     const poleMat = new THREE.MeshStandardMaterial({ color: '#94a3b8', metalness: 0.5, roughness: 0.4 })
     const lampHeadGeo = new THREE.BoxGeometry(2.2, 0.7, 0.45)
@@ -442,7 +465,6 @@ export class TennisRenderer3D {
       scene.add(head)
     }
 
-    // 審判台（左側ネット横）
     const chairMat = new THREE.MeshStandardMaterial({ color: '#e2e8f0', roughness: 0.5 })
     const legGeo = new THREE.BoxGeometry(0.08, 2.2, 0.08)
     const seatGeo = new THREE.BoxGeometry(0.75, 0.12, 0.75)
@@ -465,7 +487,6 @@ export class TennisRenderer3D {
   }
 
   private buildCourt(scene: THREE.Scene): void {
-    // 外周エプロン
     const apronGeo = new THREE.PlaneGeometry(20.0, 34.4)
     const apronMat = new THREE.MeshStandardMaterial({ roughness: 0.88 })
     const apronMesh = new THREE.Mesh(apronGeo, apronMat)
@@ -476,7 +497,6 @@ export class TennisRenderer3D {
     this.courtApronMat = apronMat
     this.disposables.push(apronGeo, apronMat)
 
-    // コート内側
     const innerGeo = new THREE.PlaneGeometry(COURT_HALF_WIDTH * 2, COURT_HALF_LENGTH * 2)
     const innerMat = new THREE.MeshStandardMaterial({ roughness: 0.84 })
     const innerMesh = new THREE.Mesh(innerGeo, innerMat)
@@ -487,7 +507,6 @@ export class TennisRenderer3D {
     this.courtInnerMat = innerMat
     this.disposables.push(innerGeo, innerMat)
 
-    // コート白線
     const lineMat = new THREE.MeshStandardMaterial({ color: '#f8fafc', roughness: 0.6 })
     this.disposables.push(lineMat)
     const lw = 0.075
@@ -501,21 +520,15 @@ export class TennisRenderer3D {
       this.disposables.push(geo)
     }
 
-    // ベースライン
     addLine(COURT_HALF_WIDTH * 2 + lw, lw, 0, -COURT_HALF_LENGTH)
     addLine(COURT_HALF_WIDTH * 2 + lw, lw, 0, COURT_HALF_LENGTH)
-    // ダブルスサイドライン
     addLine(lw, COURT_HALF_LENGTH * 2, -COURT_HALF_WIDTH, 0)
     addLine(lw, COURT_HALF_LENGTH * 2, COURT_HALF_WIDTH, 0)
-    // シングルスサイドライン
     addLine(lw, COURT_HALF_LENGTH * 2, -SINGLES_HALF_WIDTH, 0)
     addLine(lw, COURT_HALF_LENGTH * 2, SINGLES_HALF_WIDTH, 0)
-    // サービスライン
     addLine(SINGLES_HALF_WIDTH * 2, lw, 0, -SERVICE_LINE_Y)
     addLine(SINGLES_HALF_WIDTH * 2, lw, 0, SERVICE_LINE_Y)
-    // センターサービスライン
     addLine(lw, SERVICE_LINE_Y * 2, 0, 0)
-    // センターマーク
     addLine(lw, 0.45, 0, -COURT_HALF_LENGTH + 0.225)
     addLine(lw, 0.45, 0, COURT_HALF_LENGTH - 0.225)
   }
@@ -538,7 +551,6 @@ export class TennisRenderer3D {
 
   private buildNet(scene: THREE.Scene): void {
     const netHalfW = 4.95
-    // ポール
     const postGeo = new THREE.CylinderGeometry(0.06, 0.06, NET_HEIGHT + 0.14, 12)
     const postMat = new THREE.MeshStandardMaterial({ color: '#334155', metalness: 0.6, roughness: 0.35 })
     this.disposables.push(postGeo, postMat)
@@ -549,7 +561,6 @@ export class TennisRenderer3D {
       scene.add(post)
     }
 
-    // 白トップテープ
     const tapeGeo = new THREE.BoxGeometry(netHalfW * 2, 0.09, 0.04)
     const tapeMat = new THREE.MeshStandardMaterial({ color: '#f8fafc', roughness: 0.5 })
     const tape = new THREE.Mesh(tapeGeo, tapeMat)
@@ -558,14 +569,12 @@ export class TennisRenderer3D {
     scene.add(tape)
     this.disposables.push(tapeGeo, tapeMat)
 
-    // センターストラップ
     const strapGeo = new THREE.BoxGeometry(0.07, NET_HEIGHT, 0.045)
     const strap = new THREE.Mesh(strapGeo, tapeMat)
     strap.position.set(0, NET_HEIGHT / 2, 0)
     scene.add(strap)
     this.disposables.push(strapGeo)
 
-    // メッシュ網
     const netTex = createNetTexture()
     const meshGeo = new THREE.PlaneGeometry(netHalfW * 2, NET_HEIGHT - 0.08)
     const meshMat = new THREE.MeshStandardMaterial({
@@ -597,7 +606,6 @@ export class TennisRenderer3D {
     const capBrimMat = new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.5 })
     this.disposables.push(skinMat, shirtMat, accentMat, shortsMat, shoeMat, hairMat, capMat, capBrimMat)
 
-    // 胴体（ウェア）
     const torsoGeo = new THREE.CylinderGeometry(0.21, 0.17, 0.58, 12)
     const torsoMesh = new THREE.Mesh(torsoGeo, shirtMat)
     torsoMesh.position.y = 1.06
@@ -605,14 +613,12 @@ export class TennisRenderer3D {
     bodyPivot.add(torsoMesh)
     this.disposables.push(torsoGeo)
 
-    // 胸アクセントバンド
     const bandGeo = new THREE.CylinderGeometry(0.205, 0.195, 0.11, 12)
     const accentBandMesh = new THREE.Mesh(bandGeo, accentMat)
     accentBandMesh.position.y = 1.13
     bodyPivot.add(accentBandMesh)
     this.disposables.push(bandGeo)
 
-    // ショーツ腰
     const pelvisGeo = new THREE.CylinderGeometry(0.175, 0.19, 0.22, 12)
     const pelvisMesh = new THREE.Mesh(pelvisGeo, shortsMat)
     pelvisMesh.position.y = 0.72
@@ -620,7 +626,6 @@ export class TennisRenderer3D {
     bodyPivot.add(pelvisMesh)
     this.disposables.push(pelvisGeo)
 
-    // 頭部＋髪＋スポーツキャップ
     const headGroup = new THREE.Group()
     headGroup.position.y = 1.54
     bodyPivot.add(headGroup)
@@ -647,7 +652,6 @@ export class TennisRenderer3D {
     headGroup.add(capBrimMesh)
     this.disposables.push(headGeo, hairGeo, capGeo, brimGeo)
 
-    // 左右脚
     const thighGeo = new THREE.CylinderGeometry(0.075, 0.058, 0.58, 8)
     const shoeGeo = new THREE.BoxGeometry(0.13, 0.09, 0.24)
     this.disposables.push(thighGeo, shoeGeo)
@@ -669,10 +673,8 @@ export class TennisRenderer3D {
     const leftLegPivot = makeLeg(-0.1)
     const rightLegPivot = makeLeg(0.1)
 
-    // 左右腕 + ラケット
     const armGeo = new THREE.CylinderGeometry(0.055, 0.045, 0.52, 8)
     this.disposables.push(armGeo)
-
     const makeArm = (xOff: number) => {
       const pivot = new THREE.Group()
       pivot.position.set(xOff, 1.28, 0)
@@ -686,7 +688,6 @@ export class TennisRenderer3D {
     const leftArmPivot = makeArm(-0.27)
     const rightArmPivot = makeArm(0.27)
 
-    // 立体テニスラケット（右手に装備）
     const racketGroup = new THREE.Group()
     racketGroup.position.set(0, -0.49, 0.04)
     racketGroup.rotation.x = Math.PI * 0.42
@@ -719,6 +720,22 @@ export class TennisRenderer3D {
     racketGroup.add(strings)
     this.disposables.push(gripGeo, gripMat, rimGeo, rimMat, stringGeo, stringMat)
 
+    // スイング軌跡（ラケットを振った瞬間の半透明白いアーク）
+    const arcGeo = new THREE.RingGeometry(0.55, 1.05, 24, 1, -Math.PI * 0.45, Math.PI * 0.9)
+    const arcMat = new THREE.MeshBasicMaterial({
+      color: '#ffffff',
+      transparent: true,
+      opacity: 0.45,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    })
+    const swingArcMesh = new THREE.Mesh(arcGeo, arcMat)
+    swingArcMesh.rotation.x = -Math.PI / 2
+    swingArcMesh.position.set(0, 1.05, 0.25)
+    swingArcMesh.visible = false
+    bodyPivot.add(swingArcMesh)
+    this.disposables.push(arcGeo, arcMat)
+
     // 足元の影
     const shadowGeo = new THREE.CircleGeometry(0.45, 20)
     const shadowMat = new THREE.MeshBasicMaterial({ color: '#000000', transparent: true, opacity: 0.32 })
@@ -734,14 +751,14 @@ export class TennisRenderer3D {
     chargeGroup.visible = false
     root.add(chargeGroup)
 
-    const auraGeo = new THREE.CircleGeometry(0.85, 28)
-    const auraMat = new THREE.MeshBasicMaterial({ color: '#38bdf8', transparent: true, opacity: 0.28 })
+    const auraGeo = new THREE.CircleGeometry(0.92, 28)
+    const auraMat = new THREE.MeshBasicMaterial({ color: '#38bdf8', transparent: true, opacity: 0.32 })
     const chargeAuraMesh = new THREE.Mesh(auraGeo, auraMat)
     chargeAuraMesh.rotation.x = -Math.PI / 2
     chargeGroup.add(chargeAuraMesh)
 
-    const fillGeo = new THREE.RingGeometry(0.72, 0.92, 32)
-    const fillMat = new THREE.MeshBasicMaterial({ color: '#ffd700', transparent: true, opacity: 0.9, side: THREE.DoubleSide })
+    const fillGeo = new THREE.RingGeometry(0.76, 0.98, 32)
+    const fillMat = new THREE.MeshBasicMaterial({ color: '#ffd700', transparent: true, opacity: 0.92, side: THREE.DoubleSide })
     const chargeFillMesh = new THREE.Mesh(fillGeo, fillMat)
     chargeFillMesh.rotation.x = -Math.PI / 2
     chargeFillMesh.position.y = 0.005
@@ -763,16 +780,21 @@ export class TennisRenderer3D {
       stunGroup.add(s)
     }
 
-    // サーブトス中の3Dボール＋影
-    const tossGeo = new THREE.SphereGeometry(0.095, 14, 12)
-    const tossMat = new THREE.MeshStandardMaterial({ color: '#e2f529', roughness: 0.5 })
+    // サーブトス中の3Dボール（視認性重視で0.18）＋影
+    const tossGeo = new THREE.SphereGeometry(0.18, 16, 14)
+    const tossMat = new THREE.MeshStandardMaterial({
+      color: '#e8ff2b',
+      emissive: '#a8d400',
+      emissiveIntensity: 0.4,
+      roughness: 0.35,
+    })
     const tossBallMesh = new THREE.Mesh(tossGeo, tossMat)
     tossBallMesh.visible = false
     tossBallMesh.castShadow = true
     scene.add(tossBallMesh)
 
-    const tossShadowGeo = new THREE.CircleGeometry(0.11, 14)
-    const tossShadowMat = new THREE.MeshBasicMaterial({ color: '#000000', transparent: true, opacity: 0.32 })
+    const tossShadowGeo = new THREE.CircleGeometry(0.2, 16)
+    const tossShadowMat = new THREE.MeshBasicMaterial({ color: '#000000', transparent: true, opacity: 0.35 })
     const tossShadowMesh = new THREE.Mesh(tossShadowGeo, tossShadowMat)
     tossShadowMesh.rotation.x = -Math.PI / 2
     tossShadowMesh.visible = false
@@ -793,6 +815,7 @@ export class TennisRenderer3D {
       leftArmPivot,
       rightArmPivot,
       racketGroup,
+      swingArcMesh,
       shadowMesh,
       chargeGroup,
       chargeFillMesh,
@@ -805,10 +828,15 @@ export class TennisRenderer3D {
   }
 
   private buildBallAndEffects(scene: THREE.Scene): void {
-    // ボール
+    // 視認性を高めた大きめ蛍光イエローボール（半径 0.20）
     const ballTex = createTennisBallTexture()
-    const ballGeo = new THREE.SphereGeometry(0.115, 18, 14)
-    const ballMat = new THREE.MeshStandardMaterial({ map: ballTex, roughness: 0.45 })
+    const ballGeo = new THREE.SphereGeometry(0.2, 20, 16)
+    const ballMat = new THREE.MeshStandardMaterial({
+      map: ballTex,
+      emissive: '#a8d400',
+      emissiveIntensity: 0.45,
+      roughness: 0.35,
+    })
     const ballMesh = new THREE.Mesh(ballGeo, ballMat)
     ballMesh.castShadow = true
     ballMesh.visible = false
@@ -817,8 +845,8 @@ export class TennisRenderer3D {
     this.disposables.push(ballTex, ballGeo, ballMat)
 
     // ボール接地影
-    const shGeo = new THREE.CircleGeometry(0.16, 16)
-    const shMat = new THREE.MeshBasicMaterial({ color: '#000000', transparent: true, opacity: 0.4 })
+    const shGeo = new THREE.CircleGeometry(0.24, 18)
+    const shMat = new THREE.MeshBasicMaterial({ color: '#000000', transparent: true, opacity: 0.44 })
     const shMesh = new THREE.Mesh(shGeo, shMat)
     shMesh.rotation.x = -Math.PI / 2
     shMesh.visible = false
@@ -826,22 +854,38 @@ export class TennisRenderer3D {
     this.ballShadowMesh = shMesh
     this.disposables.push(shGeo, shMat)
 
-    // 着弾予測リング
-    const ringGeo = new THREE.RingGeometry(0.32, 0.46, 28)
-    const ringMat = new THREE.MeshBasicMaterial({
+    // 二重着弾予測リング
+    const targetRingGroup = new THREE.Group()
+    targetRingGroup.position.y = 0.018
+    targetRingGroup.visible = false
+    const outerGeo = new THREE.RingGeometry(0.4, 0.56, 32)
+    const outerMat = new THREE.MeshBasicMaterial({
       color: '#ff3b30',
+      transparent: true,
+      opacity: 0.9,
+      side: THREE.DoubleSide,
+    })
+    const outerMesh = new THREE.Mesh(outerGeo, outerMat)
+    outerMesh.rotation.x = -Math.PI / 2
+    targetRingGroup.add(outerMesh)
+
+    const innerGeo = new THREE.RingGeometry(0.18, 0.28, 28)
+    const innerMat = new THREE.MeshBasicMaterial({
+      color: '#ffffff',
       transparent: true,
       opacity: 0.85,
       side: THREE.DoubleSide,
     })
-    const ringMesh = new THREE.Mesh(ringGeo, ringMat)
-    ringMesh.rotation.x = -Math.PI / 2
-    ringMesh.position.y = 0.018
-    ringMesh.visible = false
-    scene.add(ringMesh)
-    this.targetRingMesh = ringMesh
-    this.targetRingMat = ringMat
-    this.disposables.push(ringGeo, ringMat)
+    const innerMesh = new THREE.Mesh(innerGeo, innerMat)
+    innerMesh.rotation.x = -Math.PI / 2
+    innerMesh.position.y = 0.002
+    targetRingGroup.add(innerMesh)
+
+    scene.add(targetRingGroup)
+    this.targetRingGroup = targetRingGroup
+    this.targetOuterMat = outerMat
+    this.targetInnerMat = innerMat
+    this.disposables.push(outerGeo, outerMat, innerGeo, innerMat)
 
     // スマッシュ★マーカー
     const starGroup = new THREE.Group()
@@ -853,7 +897,7 @@ export class TennisRenderer3D {
     const starMesh = new THREE.Mesh(starGeo, starMat)
     starMesh.rotation.x = -Math.PI / 2
     starGroup.add(starMesh)
-    const haloGeo = new THREE.RingGeometry(0.75, 0.88, 28)
+    const haloGeo = new THREE.RingGeometry(0.82, 0.96, 30)
     const haloMat = new THREE.MeshBasicMaterial({ color: '#ff9800', side: THREE.DoubleSide })
     const haloMesh = new THREE.Mesh(haloGeo, haloMat)
     haloMesh.rotation.x = -Math.PI / 2
@@ -862,16 +906,18 @@ export class TennisRenderer3D {
     this.smashStarGroup = starGroup
     this.disposables.push(starGeo, starMat, haloGeo, haloMat)
 
-    // ボール軌跡リボン
+    // カメラ向き太ビルボードリボン軌跡（頂点カラー対応）
     const maxSegments = 40
     const trailGeom = new THREE.BufferGeometry()
     const positions = new Float32Array(maxSegments * 6 * 3)
+    const colors = new Float32Array(maxSegments * 6 * 3)
     trailGeom.setAttribute('position', new THREE.BufferAttribute(positions, 3))
+    trailGeom.setAttribute('color', new THREE.BufferAttribute(colors, 3))
     trailGeom.setDrawRange(0, 0)
     const trailMat = new THREE.MeshBasicMaterial({
-      color: '#ff3b30',
+      vertexColors: true,
       transparent: true,
-      opacity: 0.62,
+      opacity: 0.78,
       side: THREE.DoubleSide,
       depthWrite: false,
     })
@@ -879,12 +925,49 @@ export class TennisRenderer3D {
     trailMesh.frustumCulled = false
     scene.add(trailMesh)
     this.trailGeom = trailGeom
-    this.trailMat = trailMat
     this.trailMesh = trailMesh
     this.disposables.push(trailGeom, trailMat)
 
+    // 左右狙い方向矢印ガイド（チャージ中／左右入力中に足元からコートへ表示）
+    const aimArrowGroup = new THREE.Group()
+    aimArrowGroup.position.y = 0.025
+    aimArrowGroup.visible = false
+    const arrowGeo = new THREE.ShapeGeometry(createAimArrowShape())
+    const arrowMat = new THREE.MeshBasicMaterial({
+      color: '#38bdf8',
+      transparent: true,
+      opacity: 0.58,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    })
+    const arrowMesh = new THREE.Mesh(arrowGeo, arrowMat)
+    arrowMesh.rotation.x = -Math.PI / 2
+    aimArrowGroup.add(arrowMesh)
+    scene.add(aimArrowGroup)
+    this.aimArrowGroup = aimArrowGroup
+    this.aimArrowMat = arrowMat
+    this.disposables.push(arrowGeo, arrowMat)
+
+    // インパクト衝撃波リングプール
+    const shockGeo = new THREE.RingGeometry(0.42, 0.58, 32)
+    this.disposables.push(shockGeo)
+    for (let i = 0; i < 4; i++) {
+      const sMat = new THREE.MeshBasicMaterial({
+        color: '#ffffff',
+        transparent: true,
+        opacity: 0.9,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      })
+      const sm = new THREE.Mesh(shockGeo, sMat)
+      sm.visible = false
+      scene.add(sm)
+      this.impactRingMeshes.push(sm)
+      this.disposables.push(sMat)
+    }
+
     // ヒットパーティクルプール
-    const pGeo = new THREE.SphereGeometry(0.065, 6, 6)
+    const pGeo = new THREE.SphereGeometry(0.075, 6, 6)
     this.disposables.push(pGeo)
     for (let i = 0; i < 40; i++) {
       const pMat = new THREE.MeshBasicMaterial({ color: '#ffd700', transparent: true, opacity: 1 })
@@ -899,6 +982,7 @@ export class TennisRenderer3D {
   render(state: RenderState): void {
     if (!this.renderer || !this.scene || !this.camera) return
     this.updateCourtTextures(state.courtId)
+    this.updateCamera(state)
 
     if (this.p1Rig) {
       this.updatePlayerRig(this.p1Rig, state.p1, state.flipCamera, state.time)
@@ -907,10 +991,69 @@ export class TennisRenderer3D {
       this.updatePlayerRig(this.p2Rig, state.p2, state.flipCamera, state.time)
     }
 
+    this.updateAimGuide(state)
     this.updateBallAndTrail(state.ball, state.flipCamera, state.time)
+    this.updateImpactRings(state.impactRings, state.flipCamera)
     this.updateParticles(state.particles, state.flipCamera)
 
     this.renderer.render(this.scene, this.camera)
+  }
+
+  private updateCamera(state: RenderState): void {
+    if (!this.camera) return
+    const localP = state.localRole === 'P1' ? state.p1 : state.p2
+    const localCamX = state.flipCamera ? -localP.x : localP.x
+    const ballCamX = state.ball.active ? (state.flipCamera ? -state.ball.x : state.ball.x) : localCamX
+
+    const targetFollowX = THREE.MathUtils.clamp(localCamX * 0.55 + ballCamX * 0.45, -1.6, 1.6)
+    this.camFollowX += (targetFollowX - this.camFollowX) * 0.08
+
+    const shakeAmt = state.cameraShake
+    const shakeX = shakeAmt > 0.01 ? (Math.random() - 0.5) * shakeAmt * 0.48 : 0
+    const shakeY = shakeAmt > 0.01 ? (Math.random() - 0.5) * shakeAmt * 0.36 : 0
+
+    const punch = state.zoomPunch
+    const fov = this.baseFov - punch * 3.0
+    if (Math.abs(this.camera.fov - fov) > 0.02) {
+      this.camera.fov = fov
+      this.camera.updateProjectionMatrix()
+    }
+
+    this.camera.position.set(this.camFollowX + shakeX, this.baseCamY + shakeY, this.baseCamZ - punch * 0.85)
+    this.camera.lookAt(this.camFollowX * 0.45 + shakeX * 0.3, 0.35 + shakeY * 0.3, this.baseLookZ)
+  }
+
+  private updateAimGuide(state: RenderState): void {
+    if (!this.aimArrowGroup || !this.aimArrowMat) return
+    const localP = state.localRole === 'P1' ? state.p1 : state.p2
+    const show =
+      state.showAimGuide &&
+      (state.phase === 'RALLY' || state.phase === 'SERVE_WAIT' || state.phase === 'SERVE_TOSS') &&
+      !localP.isDiving &&
+      localP.stunTimer <= 0
+
+    if (!show) {
+      this.aimArrowGroup.visible = false
+      return
+    }
+
+    const vx = state.flipCamera ? -localP.x : localP.x
+    const vy = state.flipCamera ? -localP.y : localP.y
+    this.aimArrowGroup.visible = true
+    this.aimArrowGroup.position.set(vx, 0.025, -vy)
+
+    // 画面左(-1) -> +26度、中央(0) -> 0度、画面右(+1) -> -26度
+    const targetAngle = -state.localScreenAim * 0.46
+    this.aimAngleSmoothed += (targetAngle - this.aimAngleSmoothed) * 0.28
+    this.aimArrowGroup.rotation.y = this.aimAngleSmoothed
+
+    const col = localP.isCharging
+      ? localP.chargeLv === 2
+        ? '#ffd700'
+        : SHOT_PARAMS[localP.pendingShotType].color
+      : '#38bdf8'
+    this.aimArrowMat.color.set(col)
+    this.aimArrowMat.opacity = localP.isCharging ? 0.72 : 0.46
   }
 
   private updatePlayerRig(rig: PlayerRig, player: PlayerEntity, flip: boolean, time: number): void {
@@ -927,11 +1070,9 @@ export class TennisRenderer3D {
     const vy = flip ? -player.y : player.y
     rig.root.position.set(vx, 0, -vy)
 
-    // 向き：手前コート（vy < 0 -> z > 0）は奥(-Z)を向き、奥コート（vy > 0 -> z < 0）は手前(+Z)を向く
     const isNear = vy < 0
     rig.bodyPivot.rotation.y = isNear ? Math.PI : 0
 
-    // 走行アニメーション
     const speed = Math.hypot(player.vx, player.vy)
     const runAmp = Math.min(1, speed / 5.5)
     const stride = Math.sin(time * 16) * 0.65 * runAmp
@@ -940,7 +1081,6 @@ export class TennisRenderer3D {
     rig.leftArmPivot.rotation.x = -stride * 0.65
     rig.bodyPivot.position.y = Math.abs(Math.sin(time * 16)) * 0.05 * runAmp
 
-    // ダイブ姿勢・硬直姿勢
     rig.bodyPivot.rotation.z = 0
     rig.bodyPivot.rotation.x = 0
     if (player.isDiving) {
@@ -953,23 +1093,33 @@ export class TennisRenderer3D {
       rig.bodyPivot.rotation.z = Math.sin(time * 22) * 0.08
     }
 
-    // ラケット腕のスイング＆チャージ構え
+    // ラケットスイング＆半透明スイング軌跡
     if (player.swingTimer > 0) {
       const p = 1 - player.swingTimer / Math.max(0.01, player.swingDuration)
       const hand = player.swingHand === 'FORE' ? 1 : -1
       rig.rightArmPivot.rotation.x = -1.25 + p * 1.4
       rig.rightArmPivot.rotation.z = hand * (0.9 - p * 2.1)
       rig.bodyPivot.rotation.y += hand * (0.35 - p * 0.7)
-    } else if (player.isCharging) {
-      rig.rightArmPivot.rotation.x = -0.6
-      rig.rightArmPivot.rotation.z = 1.05
-      rig.bodyPivot.position.y -= 0.06
+
+      if (p < 0.78) {
+        rig.swingArcMesh.visible = true
+        rig.swingArcMesh.rotation.z = hand * (-0.55 + p * 1.35)
+        ;(rig.swingArcMesh.material as THREE.MeshBasicMaterial).opacity = 0.52 * (1 - p / 0.78)
+      } else {
+        rig.swingArcMesh.visible = false
+      }
     } else {
-      rig.rightArmPivot.rotation.x = -0.35 + stride * 0.4
-      rig.rightArmPivot.rotation.z = 0.25
+      rig.swingArcMesh.visible = false
+      if (player.isCharging) {
+        rig.rightArmPivot.rotation.x = -0.6
+        rig.rightArmPivot.rotation.z = 1.05
+        rig.bodyPivot.position.y -= 0.06
+      } else {
+        rig.rightArmPivot.rotation.x = -0.35 + stride * 0.4
+        rig.rightArmPivot.rotation.z = 0.25
+      }
     }
 
-    // チャージオーラ＆足元ゲージ
     if (player.isCharging && !player.isDiving) {
       rig.chargeGroup.visible = true
       const effective = player.chargeHoldTime * char.chargeSpeed
@@ -996,7 +1146,6 @@ export class TennisRenderer3D {
       rig.chargeGroup.visible = false
     }
 
-    // 硬直星
     if (player.stunTimer > 0) {
       rig.stunGroup.visible = true
       rig.stunGroup.rotation.y = time * 6
@@ -1004,7 +1153,6 @@ export class TennisRenderer3D {
       rig.stunGroup.visible = false
     }
 
-    // サーブトスボール
     if (player.tossHeight > 0.05) {
       const bx = player.x + (player.role === 'P1' ? 0.22 : -0.22)
       const by = player.y + (player.role === 'P1' ? 0.35 : -0.35)
@@ -1021,14 +1169,22 @@ export class TennisRenderer3D {
   }
 
   private updateBallAndTrail(ball: BallState, flip: boolean, time: number): void {
-    if (!this.ballMesh || !this.ballShadowMesh || !this.targetRingMesh || !this.targetRingMat || !this.smashStarGroup || !this.trailGeom || !this.trailMat || !this.trailMesh) {
+    if (
+      !this.ballMesh ||
+      !this.ballShadowMesh ||
+      !this.targetRingGroup ||
+      !this.targetOuterMat ||
+      !this.targetInnerMat ||
+      !this.smashStarGroup ||
+      !this.trailMesh
+    ) {
       return
     }
 
     if (!ball.active) {
       this.ballMesh.visible = false
       this.ballShadowMesh.visible = false
-      this.targetRingMesh.visible = false
+      this.targetRingGroup.visible = false
       this.smashStarGroup.visible = false
       this.trailMesh.visible = false
       return
@@ -1038,13 +1194,13 @@ export class TennisRenderer3D {
     const by = flip ? -ball.y : ball.y
 
     this.ballMesh.visible = true
-    this.ballMesh.position.set(bx, Math.max(0.11, ball.z), -by)
+    this.ballMesh.position.set(bx, Math.max(0.2, ball.z), -by)
     this.ballMesh.rotation.x += 0.25
     this.ballMesh.rotation.z += 0.15
 
     this.ballShadowMesh.visible = true
     this.ballShadowMesh.position.set(bx, 0.012, -by)
-    const shScale = Math.max(0.4, 1 - ball.z * 0.12)
+    const shScale = Math.max(0.45, 1 - ball.z * 0.1)
     this.ballShadowMesh.scale.setScalar(shScale)
 
     const shotColor = ball.isSmash
@@ -1053,16 +1209,17 @@ export class TennisRenderer3D {
         ? SHOT_PARAMS.flat.color
         : SHOT_PARAMS[ball.shotType].color
 
-    // 着弾予測リング
+    // 二重着弾予測リング
     if (!ball.dead && ball.bounces === 0) {
       const tx = flip ? -ball.targetX : ball.targetX
       const ty = flip ? -ball.targetY : ball.targetY
-      this.targetRingMesh.visible = true
-      this.targetRingMesh.position.set(tx, 0.018, -ty)
-      this.targetRingMat.color.set(shotColor)
-      this.targetRingMesh.scale.setScalar(0.9 + 0.18 * Math.sin(time * 12))
+      this.targetRingGroup.visible = true
+      this.targetRingGroup.position.set(tx, 0.018, -ty)
+      this.targetOuterMat.color.set(shotColor)
+      this.targetInnerMat.color.set(ball.chargeLv === 2 || ball.isSmash ? '#ffd700' : '#ffffff')
+      this.targetRingGroup.scale.setScalar(0.92 + 0.18 * Math.sin(time * 12))
     } else {
-      this.targetRingMesh.visible = false
+      this.targetRingGroup.visible = false
     }
 
     // スマッシュ★マーカー
@@ -1071,52 +1228,140 @@ export class TennisRenderer3D {
       const sy = flip ? -ball.starY : ball.starY
       this.smashStarGroup.visible = true
       this.smashStarGroup.position.set(sx, 0.025, -sy)
-      this.smashStarGroup.rotation.y = time * 3.6
-      const stScale = 0.9 + 0.14 * Math.sin(time * 10)
-      this.smashStarGroup.scale.setScalar(stScale)
+      this.smashStarGroup.rotation.y = time * 3.8
+      this.smashStarGroup.scale.setScalar(0.95 + 0.15 * Math.sin(time * 10))
     } else {
       this.smashStarGroup.visible = false
     }
 
-    // 3Dリボン軌跡更新
+    // 太いビルボード3Dリボン軌跡更新
     if (ball.trail.length >= 2) {
-      this.trailMat.color.set(ball.isSmash || ball.chargeLv === 2 ? '#ffd700' : shotColor)
       const pts = ball.trail.slice(-38)
-      this.updateRibbonStrip(pts, flip)
+      this.updateBillboardRibbon(pts, ball, shotColor, flip, time)
     } else {
       this.trailMesh.visible = false
     }
   }
 
-  private updateRibbonStrip(pts: BallState['trail'], flip: boolean): void {
-    if (!this.trailMesh || !this.trailGeom || pts.length < 2) return
-    const attr = this.trailGeom.getAttribute('position') as THREE.BufferAttribute
-    const arr = attr.array as Float32Array
+  private updateBillboardRibbon(
+    pts: BallState['trail'],
+    ball: BallState,
+    shotColor: string,
+    flip: boolean,
+    time: number,
+  ): void {
+    if (!this.trailMesh || !this.trailGeom || !this.camera || pts.length < 2) return
+    const posAttr = this.trailGeom.getAttribute('position') as THREE.BufferAttribute
+    const colAttr = this.trailGeom.getAttribute('color') as THREE.BufferAttribute
+    const pArr = posAttr.array as Float32Array
+    const cArr = colAttr.array as Float32Array
+
+    const maxHalfW = ball.isSmash || ball.isNiceServe || ball.chargeLv === 2 ? 0.34 : 0.24
+    const isRainbow = ball.isSmash || ball.isNiceServe
+    const baseCol = new THREE.Color(shotColor)
+
     let vIdx = 0
-    for (let i = 0; i < pts.length - 1 && vIdx + 18 <= arr.length; i++) {
+    let cIdx = 0
+
+    for (let i = 0; i < pts.length - 1 && vIdx + 18 <= pArr.length; i++) {
       const a = pts[i]
       const b = pts[i + 1]
-      const ax = flip ? -a.x : a.x
-      const ay = flip ? -a.y : a.y
-      const az = Math.max(0.05, a.z)
-      const bx = flip ? -b.x : b.x
-      const by = flip ? -b.y : b.y
-      const bz = Math.max(0.05, b.z)
-      const wa = 0.08 * ((i + 1) / pts.length)
-      const wb = 0.08 * ((i + 2) / pts.length)
+      this.tmpPosA.set(flip ? -a.x : a.x, Math.max(0.08, a.z), -(flip ? -a.y : a.y))
+      this.tmpPosB.set(flip ? -b.x : b.x, Math.max(0.08, b.z), -(flip ? -b.y : b.y))
 
-      // 三角形1
-      arr[vIdx++] = ax - wa; arr[vIdx++] = az; arr[vIdx++] = -ay
-      arr[vIdx++] = ax + wa; arr[vIdx++] = az; arr[vIdx++] = -ay
-      arr[vIdx++] = bx - wb; arr[vIdx++] = bz; arr[vIdx++] = -by
-      // 三角形2
-      arr[vIdx++] = ax + wa; arr[vIdx++] = az; arr[vIdx++] = -ay
-      arr[vIdx++] = bx + wb; arr[vIdx++] = bz; arr[vIdx++] = -by
-      arr[vIdx++] = bx - wb; arr[vIdx++] = bz; arr[vIdx++] = -by
+      this.tmpTan.subVectors(this.tmpPosB, this.tmpPosA)
+      if (this.tmpTan.lengthSq() < 1e-6) {
+        this.tmpTan.set(0, 0, 1)
+      } else {
+        this.tmpTan.normalize()
+      }
+
+      this.tmpMid.addVectors(this.tmpPosA, this.tmpPosB).multiplyScalar(0.5)
+      this.tmpToCam.subVectors(this.camera.position, this.tmpMid).normalize()
+      this.tmpSide.crossVectors(this.tmpTan, this.tmpToCam)
+      if (this.tmpSide.lengthSq() < 1e-5) {
+        this.tmpSide.set(1, 0, 0)
+      } else {
+        this.tmpSide.normalize()
+      }
+
+      const tA = (i + 1) / pts.length
+      const tB = (i + 2) / pts.length
+      const wa = maxHalfW * tA
+      const wb = maxHalfW * tB
+
+      const ax1 = this.tmpPosA.x - this.tmpSide.x * wa
+      const ay1 = this.tmpPosA.y - this.tmpSide.y * wa
+      const az1 = this.tmpPosA.z - this.tmpSide.z * wa
+      const ax2 = this.tmpPosA.x + this.tmpSide.x * wa
+      const ay2 = this.tmpPosA.y + this.tmpSide.y * wa
+      const az2 = this.tmpPosA.z + this.tmpSide.z * wa
+
+      const bx1 = this.tmpPosB.x - this.tmpSide.x * wb
+      const by1 = this.tmpPosB.y - this.tmpSide.y * wb
+      const bz1 = this.tmpPosB.z - this.tmpSide.z * wb
+      const bx2 = this.tmpPosB.x + this.tmpSide.x * wb
+      const by2 = this.tmpPosB.y + this.tmpSide.y * wb
+      const bz2 = this.tmpPosB.z + this.tmpSide.z * wb
+
+      // 6頂点（2三角形）
+      pArr[vIdx++] = ax1; pArr[vIdx++] = ay1; pArr[vIdx++] = az1
+      pArr[vIdx++] = ax2; pArr[vIdx++] = ay2; pArr[vIdx++] = az2
+      pArr[vIdx++] = bx1; pArr[vIdx++] = by1; pArr[vIdx++] = bz1
+
+      pArr[vIdx++] = ax2; pArr[vIdx++] = ay2; pArr[vIdx++] = az2
+      pArr[vIdx++] = bx2; pArr[vIdx++] = by2; pArr[vIdx++] = bz2
+      pArr[vIdx++] = bx1; pArr[vIdx++] = by1; pArr[vIdx++] = bz1
+
+      if (isRainbow) {
+        this.tmpCol.setHSL((tA * 0.85 + time * 1.8) % 1, 1.0, 0.62)
+      } else {
+        this.tmpCol.copy(baseCol).multiplyScalar(0.35 + 0.65 * tA)
+      }
+      const rA = this.tmpCol.r, gA = this.tmpCol.g, bA = this.tmpCol.b
+
+      if (isRainbow) {
+        this.tmpCol.setHSL((tB * 0.85 + time * 1.8) % 1, 1.0, 0.62)
+      } else {
+        this.tmpCol.copy(baseCol).multiplyScalar(0.35 + 0.65 * tB)
+      }
+      const rB = this.tmpCol.r, gB = this.tmpCol.g, bB = this.tmpCol.b
+
+      cArr[cIdx++] = rA; cArr[cIdx++] = gA; cArr[cIdx++] = bA
+      cArr[cIdx++] = rA; cArr[cIdx++] = gA; cArr[cIdx++] = bA
+      cArr[cIdx++] = rB; cArr[cIdx++] = gB; cArr[cIdx++] = bB
+
+      cArr[cIdx++] = rA; cArr[cIdx++] = gA; cArr[cIdx++] = bA
+      cArr[cIdx++] = rB; cArr[cIdx++] = gB; cArr[cIdx++] = bB
+      cArr[cIdx++] = rB; cArr[cIdx++] = gB; cArr[cIdx++] = bB
     }
-    attr.needsUpdate = true
+
+    posAttr.needsUpdate = true
+    colAttr.needsUpdate = true
     this.trailGeom.setDrawRange(0, vIdx / 3)
     this.trailMesh.visible = vIdx > 0
+  }
+
+  private updateImpactRings(rings: ImpactRing[], flip: boolean): void {
+    if (!this.camera) return
+    for (let i = 0; i < this.impactRingMeshes.length; i++) {
+      const mesh = this.impactRingMeshes[i]
+      const ring = rings[i]
+      if (!ring) {
+        mesh.visible = false
+        continue
+      }
+      const p = 1 - ring.timer / Math.max(0.01, ring.duration)
+      mesh.visible = true
+      const rx = flip ? -ring.x : ring.x
+      const ry = flip ? -ring.y : ring.y
+      mesh.position.set(rx, Math.max(0.25, ring.z), -ry)
+      mesh.quaternion.copy(this.camera.quaternion)
+      mesh.scale.setScalar(0.35 + p * 2.5)
+      const mat = mesh.material as THREE.MeshBasicMaterial
+      mat.color.set(ring.color)
+      mat.opacity = Math.max(0, 0.92 * (1 - p))
+    }
   }
 
   private updateParticles(particles: Particle[], flip: boolean): void {

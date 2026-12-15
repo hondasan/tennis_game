@@ -66,7 +66,13 @@ class SoundEngine {
     osc.stop(now + 0.14)
   }
 
-  playHit(chargeLv: 0 | 1 | 2, shotType: ShotType, isDive: boolean, isNiceServe: boolean): void {
+  playHit(
+    chargeLv: 0 | 1 | 2,
+    shotType: ShotType,
+    isDive: boolean,
+    isNiceServe: boolean,
+    isJust = false,
+  ): void {
     const ctx = this.ensureContext()
     if (!ctx) return
     const now = ctx.currentTime
@@ -130,6 +136,21 @@ class SoundEngine {
       sGain.connect(ctx.destination)
       shimmer.start(now)
       shimmer.stop(now + 0.15)
+    }
+
+    // JUSTタイミング時の爽快な高音確認音
+    if (isJust && !isDive) {
+      const justOsc = ctx.createOscillator()
+      const jGain = ctx.createGain()
+      justOsc.type = 'triangle'
+      justOsc.frequency.setValueAtTime(1320, now)
+      justOsc.frequency.exponentialRampToValueAtTime(1760, now + 0.08)
+      jGain.gain.setValueAtTime(0.085, now)
+      jGain.gain.exponentialRampToValueAtTime(0.001, now + 0.095)
+      justOsc.connect(jGain)
+      jGain.connect(ctx.destination)
+      justOsc.start(now)
+      justOsc.stop(now + 0.1)
     }
   }
 
